@@ -1,0 +1,47 @@
+"""Per-project cached framework index and RAG store for faster parallel generation."""
+
+import threading
+
+from FrameworkProfile.context_builder import FrameworkContextBuilder
+from FrameworkProfile.indexer import FrameworkIndexer
+
+
+class FrameworkRuntime:
+    """Loaded index + RAG vectors for one project (reuse across stories)."""
+
+    def __init__(self, project_name: str, profile: dict):
+        self.project_name = project_name
+        self.profile = profile
+        self.builder = FrameworkContextBuilder(project_name, profile)
+        indexer = FrameworkIndexer(project_name, profile)
+        self.index = indexer.load_index()
+        self.rag = indexer.get_rag_store()
+
+    def build_context(self, user_story_text: str) -> str:
+        """Build LLM context using cached index/RAG (story-specific retrieval only)."""
+        return self.builder.build_context_with_assets(
+            user_story_text, self.index, self.rag
+        )
+
+
+_runtime_by_project: dict[str, FrameworkRuntime] = {}
+_runtime_lock = threading.Lock()
+
+
+def get_framework_runtime(project_name: str, profile: dict) -> FrameworkRuntime:
+    """Return cached runtime for a project, loading index/RAG once per process."""
+    with _runtime_lock:
+        cached = _runtime_by_project.get(project_name)
+        if cached is None:
+            cached = FrameworkRuntime(project_name, profile)
+            _runtime_by_project[project_name] = cached
+        return cached
+
+
+def clear_framework_runtime(project_name: str | None = None):
+    """Drop cached runtime after framework sync."""
+    with _runtime_lock:
+        if project_name:
+            _runtime_by_project.pop(project_name, None)
+        else:
+            _runtime_by_project.clear()

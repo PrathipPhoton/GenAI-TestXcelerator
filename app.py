@@ -7,6 +7,10 @@ framework indexing and change management, settings persistence, and defect analy
 
 import base64
 import os
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor, as_completed
 from flask import Flask, redirect,render_template,request,jsonify,json, url_for
 import requests
 from requests.auth import HTTPBasicAuth
@@ -46,6 +50,7 @@ from FrameworkProfile.impact_analyzer import (
     MAX_IMPACT_TEST_MATCH,
     MAX_IMPACT_STORIES_DETAILED,
 )
+from FrameworkProfile.runtime_cache import get_framework_runtime, clear_framework_runtime
 from FrameworkProfile.user_templates import (
     split_user_data,
     merge_user_data,
@@ -71,6 +76,10 @@ info=MachineInfo()
 JIRA_VERIFY_SSL = os.environ.get("JIRA_VERIFY_SSL", "").lower() in ("1", "true", "yes")
 if not JIRA_VERIFY_SSL:
     urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+GENERATION_BATCH_CONCURRENCY = int(os.environ.get("GENERATION_BATCH_CONCURRENCY", "3"))
+_generation_jobs = {}
+_generation_jobs_lock = threading.Lock()
 
 @app.route('/loadsettings', methods=['GET'])
 def load_settings():
@@ -128,14 +137,14 @@ def ensure_framework_indexed(project_name: str) -> dict:
 
 
 def build_framework_context(project_name: str, user_story_text: str) -> str:
-    """Build LLM context string from indexed framework artifacts (uses existing index)."""
+    """Build LLM context string from indexed framework artifacts (uses cached index/RAG)."""
     try:
         settings = load_project_settings(project_name)
         profile = load_framework_profile(settings)
         if not profile.get("enabled"):
             return ""
-        builder = FrameworkContextBuilder(project_name, profile)
-        return builder.build_context(user_story_text)
+        runtime = get_framework_runtime(project_name, profile)
+        return runtime.build_context(user_story_text)
     except Exception:
         return ""
 
@@ -657,6 +666,7 @@ def generate_one_story():
     project_name = data.get('project_name')
     model_provider = data.get('model_provider')
     reset = _normalize_bool(data.get('reset', False))
+    skip_global_update = _normalize_bool(data.get('skip_global_update', False))
 
     if not story_label:
         return jsonify({"error": "Error", "message": "No story specified."}), 400
@@ -686,12 +696,13 @@ def generate_one_story():
             }), 502
 
         global genAIResponse, allGeneratedScenarios
-        if reset:
-            genAIResponse = block
-            allGeneratedScenarios = [block]
-        else:
-            genAIResponse = (genAIResponse + "\n" + block) if genAIResponse else block
-            allGeneratedScenarios.append(block)
+        if not skip_global_update:
+            if reset:
+                genAIResponse = block
+                allGeneratedScenarios = [block]
+            else:
+                genAIResponse = (genAIResponse + "\n" + block) if genAIResponse else block
+                allGeneratedScenarios.append(block)
 
         return jsonify({
             "message": block,
@@ -702,6 +713,235 @@ def generate_one_story():
         return jsonify({"error": "Error", "message": str(e)}), 400
     except Exception as e:
         return jsonify({"error": "Error", "message": str(e)}), 500
+
+
+@app.route('/generation/finalize', methods=['POST'])
+def finalize_generation():
+    """Set server-side generation buffers after parallel multi-story runs."""
+    data = request.json or {}
+    blocks = data.get('blocks', [])
+    if not isinstance(blocks, list):
+        return jsonify({"error": "Error", "message": "blocks must be a list."}), 400
+
+    cleaned = [str(b).strip() for b in blocks if b and str(b).strip()]
+    if not cleaned:
+        return jsonify({"error": "Error", "message": "No generated content to finalize."}), 400
+
+    global genAIResponse, allGeneratedScenarios
+    allGeneratedScenarios = cleaned
+    genAIResponse = "\n".join(cleaned)
+    return jsonify({
+        "message": genAIResponse,
+        "count": len(cleaned),
+    })
+
+
+def _prune_generation_jobs():
+    """Keep in-memory job map bounded."""
+    with _generation_jobs_lock:
+        if len(_generation_jobs) <= 20:
+            return
+        sorted_ids = sorted(
+            _generation_jobs.keys(),
+            key=lambda jid: _generation_jobs[jid].get("started_at", 0),
+        )
+        for jid in sorted_ids[:-20]:
+            _generation_jobs.pop(jid, None)
+
+
+def _batch_story_worker(task: dict) -> dict:
+    """Picklable worker: generate one story in a separate process (no GIL sharing)."""
+    index = task["index"]
+    label = task["label"]
+    try:
+        block, _story_key, _summary = _generate_story_from_label(
+            task["project_name"],
+            task["model_provider"],
+            task["settings"],
+            task["profile"],
+            label,
+            task["scenario"],
+            task["code"],
+            task["context"],
+            task["prompt"],
+            llm=LLMConnection(),
+        )
+        return {"index": index, "ok": True, "message": block, "label": label}
+    except Exception as e:
+        return {"index": index, "ok": False, "error": str(e), "label": label}
+
+
+def _generation_batch_worker(job_id: str, story_labels: list, gen_kwargs: dict):
+    """Run story generations in a process pool for true parallel LLM calls."""
+    job = _generation_jobs.get(job_id)
+    if not job:
+        return
+
+    concurrency = min(GENERATION_BATCH_CONCURRENCY, len(story_labels))
+
+    if gen_kwargs.get("profile", {}).get("enabled"):
+        try:
+            get_framework_runtime(gen_kwargs["project_name"], gen_kwargs["profile"])
+        except Exception:
+            pass
+
+    tasks = [
+        {
+            "index": i,
+            "label": label,
+            "project_name": gen_kwargs["project_name"],
+            "model_provider": gen_kwargs["model_provider"],
+            "settings": gen_kwargs["settings"],
+            "profile": gen_kwargs["profile"],
+            "scenario": gen_kwargs["scenario"],
+            "code": gen_kwargs["code"],
+            "context": gen_kwargs["context"],
+            "prompt": gen_kwargs["prompt"],
+        }
+        for i, label in enumerate(story_labels)
+    ]
+
+    app.logger.info(
+        "Batch %s: launching %s stories with %s worker process(es)",
+        job_id[:8], len(story_labels), concurrency,
+    )
+
+    try:
+        with ProcessPoolExecutor(max_workers=concurrency) as executor:
+            future_to_label = {}
+            for task in tasks:
+                future = executor.submit(_batch_story_worker, task)
+                future_to_label[future] = task["label"]
+                with _generation_jobs_lock:
+                    if task["label"] not in job["in_flight"]:
+                        job["in_flight"].append(task["label"])
+
+            for future in as_completed(future_to_label):
+                label = future_to_label[future]
+                result = future.result()
+                with _generation_jobs_lock:
+                    job["results"][result["index"]] = {
+                        "ok": result.get("ok"),
+                        "message": result.get("message"),
+                        "error": result.get("error"),
+                        "label": result.get("label", label),
+                    }
+                    if label in job["in_flight"]:
+                        job["in_flight"].remove(label)
+                    job["completed"] += 1
+                    if not result.get("ok"):
+                        job["errors"].append({
+                            "label": label,
+                            "error": result.get("error", "Generation failed"),
+                        })
+                app.logger.info(
+                    "Batch %s: finished %s (%s/%s)",
+                    job_id[:8], label, job["completed"], job["total"],
+                )
+
+        successful = [
+            r["message"]
+            for r in job["results"]
+            if r and r.get("ok") and r.get("message")
+        ]
+        global genAIResponse, allGeneratedScenarios
+        allGeneratedScenarios = successful
+        genAIResponse = "\n".join(successful)
+
+        with _generation_jobs_lock:
+            job["status"] = "done" if successful else "error"
+            if not successful and not job["errors"]:
+                job["errors"].append({"label": "", "error": "All story generations failed."})
+    except Exception as e:
+        app.logger.exception("Batch %s failed: %s", job_id[:8], e)
+        with _generation_jobs_lock:
+            job["status"] = "error"
+            job["errors"].append({"label": "", "error": str(e)})
+    finally:
+        _prune_generation_jobs()
+
+
+@app.route('/generation/batch/start', methods=['POST'])
+def start_generation_batch():
+    """Start parallel multi-story generation; poll /generation/batch/<job_id> for progress."""
+    data = request.json or {}
+    story_labels = data.get("story_labels") or []
+    if not isinstance(story_labels, list) or not story_labels:
+        return jsonify({"error": "Error", "message": "No stories specified."}), 400
+
+    context = data.get("context")
+    if not context:
+        return jsonify({"error": "Error", "message": "Please enter a valid context."}), 400
+
+    project_name = data.get("project_name")
+    try:
+        settings = load_project_settings(project_name)
+    except (ValueError, FileNotFoundError) as e:
+        return jsonify({"error": "Error", "message": str(e)}), 404
+
+    try:
+        profile = load_framework_profile(settings)
+    except Exception:
+        profile = {}
+
+    job_id = str(uuid.uuid4())
+    job = {
+        "id": job_id,
+        "status": "running",
+        "total": len(story_labels),
+        "completed": 0,
+        "concurrency": min(GENERATION_BATCH_CONCURRENCY, len(story_labels)),
+        "in_flight": [],
+        "results": [None] * len(story_labels),
+        "errors": [],
+        "started_at": time.time(),
+    }
+    gen_kwargs = {
+        "project_name": project_name,
+        "model_provider": data.get("model_provider"),
+        "settings": settings,
+        "profile": profile,
+        "scenario": data.get("scenario"),
+        "code": data.get("code"),
+        "context": context,
+        "prompt": data.get("prompt"),
+    }
+
+    with _generation_jobs_lock:
+        _generation_jobs[job_id] = job
+
+    threading.Thread(
+        target=_generation_batch_worker,
+        args=(job_id, story_labels, gen_kwargs),
+        daemon=False,
+    ).start()
+
+    return jsonify({
+        "job_id": job_id,
+        "total": len(story_labels),
+        "concurrency": job["concurrency"],
+    })
+
+
+@app.route('/generation/batch/<job_id>', methods=['GET'])
+def generation_batch_status(job_id):
+    """Return progress and partial results for a parallel generation job."""
+    with _generation_jobs_lock:
+        job = _generation_jobs.get(job_id)
+        if not job:
+            return jsonify({"error": "Error", "message": "Generation job not found."}), 404
+        payload = {
+            "job_id": job_id,
+            "status": job["status"],
+            "total": job["total"],
+            "completed": job["completed"],
+            "concurrency": job["concurrency"],
+            "in_flight": list(job["in_flight"]),
+            "running_count": len(job["in_flight"]),
+            "results": job["results"],
+            "errors": job["errors"],
+        }
+    return jsonify(payload)
 
 
 def getKeySummary(issue: dict):
@@ -963,6 +1203,7 @@ def framework_sync():
         full_sync = bool(data.get("full_sync", False))
         result = indexer.sync(quick=not full_sync)
         stats = result["stats"]
+        clear_framework_runtime(project_name)
 
         if "framework" not in settings:
             settings["framework"] = {}
@@ -1554,5 +1795,4 @@ def extract_description(doc_dict):
 
 
 if __name__ == '__main__':
-   
-   app.run(debug=True, port="5001")
+   app.run(debug=True, port="5001", threaded=True)

@@ -5,6 +5,8 @@
 
 var pendingFrameworkChanges = null;
 var generationInProgress = false;
+/** Max concurrent /generate_one_story requests during multi-story generation. */
+var GENERATION_CONCURRENCY = 3;
 
 // --- Framework review UI ---
 
@@ -446,7 +448,7 @@ function displayGenerationOutput(message) {
 }
 
 /** Shows the generation progress bar (current = completed count, total = story count). */
-function showGenerationProgress(current, total, storyLabel) {
+function showGenerationProgress(current, total, storyLabel, options = {}) {
     const panel = document.getElementById("generationProgressPanel");
     const label = document.getElementById("generationProgressLabel");
     const percentEl = document.getElementById("generationProgressPercent");
@@ -460,9 +462,21 @@ function showGenerationProgress(current, total, storyLabel) {
     const safeTotal = Math.max(1, total);
     const pct = Math.round((current / safeTotal) * 100);
     const activeIndex = Math.min(current + 1, safeTotal);
-    const statusText = current >= safeTotal
-        ? `Completed ${safeTotal}/${safeTotal} stories`
-        : `Generating story ${activeIndex}/${safeTotal}…`;
+    const inFlight = options.inFlight || 0;
+    const parallel = !!options.parallel;
+    let statusText;
+    if (current >= safeTotal) {
+        statusText = `Completed ${safeTotal}/${safeTotal} stories`;
+    } else if (parallel) {
+        const running = options.inFlight || 0;
+        statusText = `Generating stories — ${current}/${safeTotal} done`;
+        if (running > 0) {
+            statusText += `, ${running} running in parallel`;
+        }
+        statusText += "…";
+    } else {
+        statusText = `Generating story ${activeIndex}/${safeTotal}…`;
+    }
 
     panel.hidden = false;
     label.innerHTML = `<i class="bi bi-stars"></i> ${statusText}`;
@@ -513,7 +527,7 @@ function validateGenerationOptions(opts) {
 }
 
 /** POST one story to /generate_one_story. */
-async function fetchOneStoryGeneration(storyLabel, opts, reset) {
+async function fetchOneStoryGeneration(storyLabel, opts, reset, skipGlobalUpdate) {
     const response = await fetch("/generate_one_story", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -525,7 +539,8 @@ async function fetchOneStoryGeneration(storyLabel, opts, reset) {
             code: opts.code,
             context: opts.context,
             prompt: opts.prompt,
-            reset: reset,
+            reset: !!reset,
+            skip_global_update: !!skipGlobalUpdate,
         }),
     });
     const data = await response.json().catch(() => ({}));
@@ -536,6 +551,184 @@ async function fetchOneStoryGeneration(storyLabel, opts, reset) {
         throw new Error(`Empty output for ${storyLabel}`);
     }
     return data;
+}
+
+/** Sync combined multi-story output to the server for export endpoints. */
+async function finalizeGenerationOutput(blocks, projectName) {
+    const response = await fetch("/generation/finalize", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+            project_name: projectName,
+            blocks,
+        }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || data.error) {
+        throw new Error(data.message || data.error || "Failed to finalize generation output.");
+    }
+    return data;
+}
+
+/** Join successful story outputs in original selection order. */
+function buildOrderedGenerationOutput(results) {
+    const parts = [];
+    for (const entry of results) {
+        if (entry && entry.ok && entry.message) {
+            parts.push(entry.message);
+        }
+    }
+    return parts.join("\n");
+}
+
+/** Labels of stories currently being generated (for progress display). */
+function getActiveGenerationLabels(storyLabels, results, inFlightLabels) {
+    if (inFlightLabels.length) {
+        return inFlightLabels.slice(0, 3).join(", ");
+    }
+    for (let i = 0; i < results.length; i++) {
+        if (!results[i]) {
+            return storyLabels[i] || "";
+        }
+    }
+    return storyLabels[storyLabels.length - 1] || "";
+}
+
+/** Sleep for polling generation batch status. */
+function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Start server-side parallel batch and poll until complete. */
+async function runBatchParallelGeneration(storyLabels, outputBox, opts) {
+    const startResp = await fetch("/generation/batch/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+            project_name: opts.projectName,
+            model_provider: opts.modelProvider,
+            story_labels: storyLabels,
+            scenario: opts.scenario,
+            code: opts.code,
+            context: opts.context,
+            prompt: opts.prompt,
+        }),
+    });
+    const startData = await startResp.json().catch(() => ({}));
+    if (!startResp.ok || startData.error) {
+        throw new Error(startData.message || startData.error || `Batch start failed (${startResp.status})`);
+    }
+
+    const jobId = startData.job_id;
+    const total = startData.total || storyLabels.length;
+    const concurrency = startData.concurrency || GENERATION_CONCURRENCY;
+    const failures = [];
+
+    while (true) {
+        const statusResp = await fetch(`/generation/batch/${encodeURIComponent(jobId)}`);
+        const status = await statusResp.json().catch(() => ({}));
+        if (!statusResp.ok || status.error) {
+            throw new Error(status.message || status.error || "Failed to read generation progress.");
+        }
+
+        const completed = status.completed || 0;
+        const inFlight = status.in_flight || [];
+        const runningCount = status.running_count ?? inFlight.length;
+        const results = status.results || [];
+
+        outputBox.value = buildOrderedGenerationOutput(results);
+        outputBox.scrollTop = outputBox.scrollHeight;
+
+        const activeLabel = inFlight.length
+            ? inFlight.slice(0, concurrency).join(", ")
+            : (storyLabels[completed] || storyLabels[total - 1] || "");
+
+        showGenerationProgress(completed, total, activeLabel, {
+            parallel: true,
+            inFlight: runningCount,
+        });
+
+        if (status.status === "done" || status.status === "error") {
+            (status.errors || []).forEach((err) => {
+                failures.push({ label: err.label || "Story", error: err.error || "Unknown error" });
+            });
+            results.forEach((entry, idx) => {
+                if (entry && !entry.ok) {
+                    failures.push({
+                        label: entry.label || storyLabels[idx] || "Story",
+                        error: entry.error || "Generation failed",
+                    });
+                }
+            });
+
+            const successfulBlocks = results
+                .filter((entry) => entry && entry.ok && entry.message)
+                .map((entry) => entry.message);
+
+            if (!successfulBlocks.length) {
+                throw new Error(failures[0]?.error || "All story generations failed.");
+            }
+
+            return { results, successfulBlocks, failures, total };
+        }
+
+        await sleep(500);
+    }
+}
+
+/** Generates stories via server process pool (true parallel LLM calls). */
+async function runParallelGeneration(storyLabels, outputBox) {
+    const opts = getGenerationOptions();
+    const err = validateGenerationOptions(opts);
+    if (err) {
+        showAlert(err);
+        return;
+    }
+    if (!storyLabels.length) {
+        showAlert("Please select at least one user story.");
+        return;
+    }
+    if (generationInProgress) {
+        showAlert("Generation already in progress. Please wait.");
+        return;
+    }
+
+    const total = storyLabels.length;
+    generationInProgress = true;
+    switchAppTab("generation");
+    outputBox.value = "";
+    showGenerationProgress(0, total, storyLabels[0], { parallel: true, inFlight: 0 });
+    startSpinner();
+
+    try {
+        const { results, successfulBlocks, failures, total: batchTotal } =
+            await runBatchParallelGeneration(storyLabels, outputBox, opts);
+
+        const combined = buildOrderedGenerationOutput(results);
+        displayGenerationOutput(combined);
+        hide_displayExportButton("display");
+        enableReviewChangesButton(true);
+        showGenerationProgress(batchTotal, batchTotal, storyLabels[batchTotal - 1], {
+            parallel: true,
+            inFlight: 0,
+        });
+
+        if (failures.length) {
+            const detail = failures
+                .slice(0, 5)
+                .map((f) => `${f.label}: ${f.error}`)
+                .join("\n");
+            const suffix = failures.length > 5 ? `\n…and ${failures.length - 5} more.` : "";
+            showAlert(`${successfulBlocks.length}/${batchTotal} stories generated.\n\nFailed:\n${detail}${suffix}`);
+        }
+    } catch (error) {
+        console.error("Error generating scenarios:", error);
+        showAlert(error.message || "Failed to generate scenarios.");
+    } finally {
+        generationInProgress = false;
+        hideGenerationProgress();
+        endSpinner();
+    }
 }
 
 /** POST single inline story content to /single_scenarios. */
@@ -563,62 +756,6 @@ async function fetchSingleStoryGeneration(content, opts) {
     return data;
 }
 
-/** Generates stories sequentially with n/n progress updates. */
-async function runSequentialGeneration(storyLabels, outputBox) {
-    const opts = getGenerationOptions();
-    const err = validateGenerationOptions(opts);
-    if (err) {
-        showAlert(err);
-        return;
-    }
-    if (!storyLabels.length) {
-        showAlert("Please select at least one user story.");
-        return;
-    }
-    if (generationInProgress) {
-        showAlert("Generation already in progress. Please wait.");
-        return;
-    }
-
-    const total = storyLabels.length;
-    generationInProgress = true;
-    switchAppTab("generation");
-    outputBox.value = "";
-    showGenerationProgress(0, total, storyLabels[0]);
-    startSpinner();
-
-    let combined = "";
-
-    try {
-        for (let i = 0; i < total; i++) {
-            const label = storyLabels[i];
-            showGenerationProgress(i, total, label);
-
-            const data = await fetchOneStoryGeneration(label, opts, i === 0);
-            combined += (combined ? "\n" : "") + data.message;
-            outputBox.value = combined;
-            outputBox.scrollTop = outputBox.scrollHeight;
-            showGenerationProgress(i + 1, total, label);
-        }
-
-        displayGenerationOutput(combined);
-        hide_displayExportButton("display");
-        enableReviewChangesButton(true);
-    } catch (error) {
-        console.error("Error generating scenarios:", error);
-        if (combined) {
-            outputBox.value = combined;
-        } else {
-            outputBox.value = "";
-        }
-        showAlert(error.message || "Failed to generate scenarios.");
-    } finally {
-        generationInProgress = false;
-        hideGenerationProgress();
-        endSpinner();
-    }
-}
-
 /** Posts selected multi-story checkboxes to generate scenarios and code. */
 async function getSelectedStories() {
     const checkboxes = document.querySelectorAll("#editableDiv .story-list-item input[type='checkbox']");
@@ -632,7 +769,7 @@ async function getSelectedStories() {
     });
 
     const outputBox = document.getElementById("rightTextBox");
-    await runSequentialGeneration(selectedStories, outputBox);
+    await runParallelGeneration(selectedStories, outputBox);
 }
 
 /** Generates BDD scenarios for single or multi story mode. */

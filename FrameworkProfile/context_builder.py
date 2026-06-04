@@ -33,14 +33,24 @@ class FrameworkContextBuilder:
         if not self.profile.get("enabled"):
             return ""
 
+        index = self.indexer.load_index()
+        rag = self.indexer.get_rag_store() if index else None
+        return self.build_context_with_assets(user_story_text, index, rag)
+
+    def build_context_with_assets(
+        self, user_story_text: str, index: dict | None, rag: RAGStore | None
+    ) -> str:
+        """Build context using pre-loaded index/RAG (safe for parallel story generation)."""
+        if not self.profile.get("enabled"):
+            return ""
+
         sections = [self._build_profile_section()]
 
         if self.profile.get("customContext"):
             sections.append(f"Client-specific instructions:\n{self.profile['customContext']}")
 
-        index = self.indexer.load_index()
         if index and self.profile.get("reuseExistingSteps", True):
-            rag_section = self._build_rag_section(user_story_text)
+            rag_section = self._build_rag_section_cached(user_story_text, rag)
             if rag_section:
                 sections.append(rag_section)
 
@@ -54,6 +64,44 @@ class FrameworkContextBuilder:
 
         sections.append(self._build_generation_rules())
         return "\n\n".join(s for s in sections if s)
+
+    def _build_rag_section_cached(self, user_story_text: str, rag: RAGStore | None) -> str:
+        """RAG retrieval using a pre-loaded vector store."""
+        if not rag or rag.chunk_count == 0:
+            return ""
+
+        hits = rag.search(user_story_text, top_k=self.MAX_RAG_RESULTS)
+        if not hits:
+            return ""
+
+        parts = [
+            "=== RAG RETRIEVAL (semantic match — reuse these artifacts) ===",
+            f"Found {len(hits)} relevant framework artifact(s):\n",
+        ]
+
+        for hit in hits:
+            score = hit.get("score", 0)
+            artifact_type = hit.get("type", "")
+            parts.append(f"[{artifact_type}] score={score} | File: {hit.get('file', '')}")
+            if hit.get("className"):
+                parts.append(f"  Class: {hit['className']}")
+
+            if artifact_type == "astStep":
+                parts.append(f"  REUSE: {hit.get('preview', '')}")
+            elif artifact_type == "stepDef" and hit.get("steps"):
+                for step in hit["steps"][: self.MAX_STEPS_PER_DEF]:
+                    parts.append(f"  {step.get('signature', step.get('pattern', ''))}")
+            elif artifact_type == "pageObject" and hit.get("methods"):
+                parts.append(f"  Methods: {', '.join(hit['methods'][:15])}")
+            elif hit.get("preview"):
+                parts.append(f"  Preview:\n{hit['preview'][:400]}\n")
+
+        return "\n".join(parts)
+
+    def _build_rag_section(self, user_story_text: str) -> str:
+        """Retrieve semantically similar framework artifacts via TF-IDF RAG."""
+        rag = self.indexer.get_rag_store()
+        return self._build_rag_section_cached(user_story_text, rag)
 
     def get_retrieval_summary(self, user_story_text: str) -> dict:
         """Return counts and top hits for UI reuse report."""
@@ -87,40 +135,6 @@ class FrameworkContextBuilder:
             f"Reuse Existing Steps: {self.profile.get('reuseExistingSteps', True)}\n"
             f"Intelligence: RAG semantic search + Java AST step registry"
         )
-
-    def _build_rag_section(self, user_story_text: str) -> str:
-        """Retrieve semantically similar framework artifacts via TF-IDF RAG."""
-        rag = self.indexer.get_rag_store()
-        if rag.chunk_count == 0:
-            return ""
-
-        hits = rag.search(user_story_text, top_k=self.MAX_RAG_RESULTS)
-        if not hits:
-            return ""
-
-        parts = [
-            "=== RAG RETRIEVAL (semantic match — reuse these artifacts) ===",
-            f"Found {len(hits)} relevant framework artifact(s):\n",
-        ]
-
-        for hit in hits:
-            score = hit.get("score", 0)
-            artifact_type = hit.get("type", "")
-            parts.append(f"[{artifact_type}] score={score} | File: {hit.get('file', '')}")
-            if hit.get("className"):
-                parts.append(f"  Class: {hit['className']}")
-
-            if artifact_type == "astStep":
-                parts.append(f"  REUSE: {hit.get('preview', '')}")
-            elif artifact_type == "stepDef" and hit.get("steps"):
-                for step in hit["steps"][: self.MAX_STEPS_PER_DEF]:
-                    parts.append(f"  {step.get('signature', step.get('pattern', ''))}")
-            elif artifact_type == "pageObject" and hit.get("methods"):
-                parts.append(f"  Methods: {', '.join(hit['methods'][:15])}")
-            elif hit.get("preview"):
-                parts.append(f"  Preview:\n{hit['preview'][:400]}\n")
-
-        return "\n".join(parts)
 
     def _build_ast_section(self, user_story_text: str, index: dict) -> str:
         """Match user story text against AST-parsed Cucumber step definitions."""
