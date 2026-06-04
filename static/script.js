@@ -1,19 +1,48 @@
-var $j = jQuery.noConflict();
+/**
+ * GenAI QE Accelerator — client-side UI for Jira story fetch, BDD/test generation,
+ * framework sync and change review, project settings, and modal workflows.
+ */
+
+var pendingFrameworkChanges = null;
+var generationInProgress = false;
+
+// --- Framework review UI ---
+
+/** Enables or disables the Review Changes button. */
+function enableReviewChangesButton(enabled) {
+    const btn = document.getElementById("btnReviewChanges");
+    if (btn) btn.disabled = !enabled;
+}
+
+/** Returns the trimmed value of the active project dropdown. */
+function getActiveProjectName() {
+    const select = document.getElementById('projectSelect');
+    return select && select.value ? select.value.trim() : '';
+}
+
+// --- Story fetching ---
+
+/** Loads a single Jira story or all stories based on the Get User Story button label. */
 function loadUserStory() {
-    let btnInnerText = btnUserStory.innerText;
-    if(btnInnerText==="Get User Story"){
-        const jiraId = document.getElementById("txtStoryID").value;
-        const projectName = document.getElementById('projectSelect').value;
+    const btn = document.getElementById("btnUserStory");
+    const btnInnerText = btn ? btn.innerText.trim() : "";
+    if (btnInnerText === "Get User Story") {
+        const jiraId = document.getElementById("txtStoryID").value.trim();
+        const projectName = getActiveProjectName();
+        if (!projectName) {
+            alert("Please select a project in Settings.");
+            return;
+        }
         if (!jiraId) {
             alert("Please enter a valid JIRA ID.");
             return;
         }
         const data = {
-        jira_id: jiraId,
-        project_name: projectName
-    };
-        //Spinner html file
-        editableDiv.innerText = '';
+            jira_id: jiraId,
+            project_name: projectName
+        };
+        document.getElementById("editableDiv").innerHTML = '';
+        showStoryCheckAll(false);
         startSpinner();
 
         fetch('/single_UserStory', {
@@ -28,325 +57,835 @@ function loadUserStory() {
             if (data.error) {
                 endSpinner();
                 alert(data.message);
-                
+
             } else {
-                editableDiv.innerText = data.message;
+                document.getElementById("editableDiv").innerText = data.message;
                 endSpinner();
             }
         })
         .catch(error => {
-            // console.error('Error fetching User Story:', error);
+            endSpinner();
             alert('Failed to fetch JIRA story.');
         });
-}
-else{
-    editableDiv.innerText = '';
-    startSpinner();
-    loadMultUserStory()
-    
- 
-}
-
+    } else {
+        document.getElementById("editableDiv").innerHTML = '';
+        showStoryCheckAll(false);
+        startSpinner();
+        loadMultUserStory();
+    }
 }
 
-// function function_spinningDisplay() {
-//     $j.ajax({
-//         url: '/spinner',
-//         method: 'GET',
-//         success: function(data) {
-//             console.log(data); // Check the response data
-//             $('#overlay').html(data);
-//             $('#overlay').css('display', 'flex');
-//         }
-//     });
-// }
-
-// function function_HideDisplay() {
-//     // document.getElementById('overlay').style.display = 'none';
-// }
+/** Shows or hides the export dropdown button and Review Changes control. */
 function hide_displayExportButton(name){
     const button=document.getElementById("dropdownMenuButton1")
     if(name=="hide"){
-   // document.getElementById("dropdownMenuButton1").style.display = "none";
    button.disabled=true;
+   enableReviewChangesButton(false);
     }else{
-      //  document.getElementById("dropdownMenuButton1").style.display = "block";
       button.disabled=false;
     }
 }
- 
+
+/** Shows or hides the select-all checkbox in the User Stories panel header. */
+function showStoryCheckAll(show) {
+    const wrapper = document.getElementById("storyCheckAllWrapper");
+    const checkAll = document.getElementById("checkAllStories");
+    if (!wrapper) return;
+    wrapper.hidden = !show;
+    if (checkAll) {
+        checkAll.checked = false;
+        checkAll.indeterminate = false;
+    }
+}
+
+/** Syncs the select-all checkbox with individual story checkbox states. */
+function updateCheckAllState() {
+    const checkAll = document.getElementById("checkAllStories");
+    const boxes = document.querySelectorAll("#editableDiv .story-list-item input[type='checkbox']");
+    if (!checkAll || boxes.length === 0) return;
+
+    const checkedCount = Array.from(boxes).filter((cb) => cb.checked).length;
+    checkAll.checked = checkedCount === boxes.length;
+    checkAll.indeterminate = checkedCount > 0 && checkedCount < boxes.length;
+}
+
+/** Checks or unchecks every story in the multi-story list. */
+function toggleAllStories(checked) {
+    document.querySelectorAll("#editableDiv .story-list-item input[type='checkbox']").forEach((cb) => {
+        cb.checked = checked;
+    });
+    const checkAll = document.getElementById("checkAllStories");
+    if (checkAll) checkAll.indeterminate = false;
+}
+
+/** Fetches multiple Jira user stories and renders them as a checkbox list. */
 function loadMultUserStory() {
-    const projectName = document.getElementById('projectSelect').value;
-    console.log(projectName)
-    const data = {
-        project_name: projectName
-    };
+    const projectName = getActiveProjectName();
+    if (!projectName) {
+        endSpinner();
+        showAlert("Please select a project in Settings (gear icon).");
+        return;
+    }
+
     fetch('/multi_UserStory', {
         method: 'POST',
         headers: {
             'Content-Type': 'application/json'
         },
-        body: JSON.stringify(data)
+        body: JSON.stringify({ project_name: projectName })
     })
-    .then(response => response.json())
-        .then(data => {
-            if (data.error) {
-                endSpinner();
-                alert(data.message);
-            } else {
-                let textarea = document.getElementById("editableDiv");
-                data.user_stories.forEach((story, index) => {
-                    let div = document.createElement("div");
-                    div.classList.add("checkbox");
-                    
-                    let checkbox = document.createElement("input");
-                    checkbox.type = "checkbox";
-                    
-                    let label = document.createElement("span");
-                    Editable = true;
-                    label.innerText = `${story[0]}: ${story[1]}`;
-                    
-                    div.appendChild(checkbox);
-                    div.appendChild(label);
-                    textarea.appendChild(div);
-                });
+    .then(async (response) => {
+        let data = {};
+        try { data = await response.json(); } catch (e) { /* ignore */ }
 
-                endSpinner();
-            }
-        })
-    .catch(error => {
-        console.error('Error generating scenarios:', error);
+        if (!response.ok || data.error) {
+            endSpinner();
+            showAlert(data.message || data.error || `Failed to fetch stories (${response.status})`);
+            return;
+        }
+
+        const container = document.getElementById("editableDiv");
+        container.innerHTML = "";
+        const stories = data.user_stories || [];
+
+        if (stories.length === 0) {
+            const msg = document.createElement("div");
+            msg.className = "story-empty-msg";
+            msg.textContent = data.message || "No user stories found for your JQL query.";
+            container.appendChild(msg);
+            showStoryCheckAll(false);
+            endSpinner();
+            return;
+        }
+
+        stories.forEach((story) => {
+            const div = document.createElement("div");
+            div.classList.add("story-list-item");
+
+            const checkbox = document.createElement("input");
+            checkbox.type = "checkbox";
+            checkbox.addEventListener("change", updateCheckAllState);
+
+            const label = document.createElement("span");
+            label.className = "story-label";
+            label.innerText = `${story[0]}: ${story[1]}`;
+
+            div.appendChild(checkbox);
+            div.appendChild(label);
+            container.appendChild(div);
+        });
+
+        showStoryCheckAll(true);
         endSpinner();
-        alert('Failed to generate scenarios.');
+    })
+    .catch(error => {
+        console.error('Error fetching user stories:', error);
+        endSpinner();
+        showAlert('Failed to fetch user stories. Check Jira settings and network.');
     });
-    
 }
 
+/** Filters the multi-story list by story ID text in the search box. */
 function searchStory() {
     let searchID = document.getElementById("txtStoryID").value.toLowerCase();
-    let textarea = document.getElementById("editableDiv");
-    let stories = textarea.childNodes;
+    let items = document.querySelectorAll("#editableDiv .story-list-item");
 
-    stories.forEach(div => {
-        let label = div.querySelector("span");
+    items.forEach(div => {
+        let label = div.querySelector(".story-label");
         if (label && label.innerText.toLowerCase().includes(searchID)) {
-            div.style.display = 'block';
+            div.style.display = 'flex';
         } else {
             div.style.display = 'none';
         }
     });
 }
 
-document.getElementById("txtStoryID").addEventListener("input", searchStory);
+// --- Framework settings & status ---
 
+const FRAMEWORK_LANGUAGE_EXTENSIONS = {
+    java: { feature: ".feature", stepDef: ".java", pageObject: ".java" },
+    typescript: { feature: ".spec.ts", stepDef: ".ts", pageObject: ".ts" },
+    javascript: { feature: ".feature", stepDef: ".js", pageObject: ".js" },
+    python: { feature: ".feature", stepDef: ".py", pageObject: ".py" },
+    robot: { feature: ".robot", stepDef: ".robot", pageObject: ".robot" },
+};
 
-function getSelectedStories() {
+/** Updates file extension defaults when language changes in the add-framework modal. */
+function onNewFrameworkLanguageChange() {
+    const language = document.getElementById("new_framework_language")?.value || "java";
+    const ext = FRAMEWORK_LANGUAGE_EXTENSIONS[language] || FRAMEWORK_LANGUAGE_EXTENSIONS.java;
+    const featureEl = document.getElementById("new_framework_feature_ext");
+    const stepEl = document.getElementById("new_framework_step_ext");
+    const pageEl = document.getElementById("new_framework_page_ext");
+    if (featureEl) featureEl.value = ext.feature;
+    if (stepEl) stepEl.value = ext.stepDef;
+    if (pageEl) pageEl.value = ext.pageObject;
+}
 
+/** Repopulates the framework type dropdown from the server. */
+async function refreshFrameworkTypeOptions(selectedKey) {
+    const select = document.getElementById("framework_type");
+    if (!select) return;
+
+    try {
+        const resp = await fetch("/framework/templates");
+        const data = await resp.json();
+        const templates = data.templates || [];
+        const current = selectedKey || select.value;
+        select.innerHTML = templates.map((tmpl) =>
+            `<option value="${escapeHtml(tmpl.key)}">${escapeHtml(tmpl.label)}${tmpl.custom ? " (custom)" : ""}</option>`
+        ).join("");
+        if (current && templates.some((t) => t.key === current)) {
+            select.value = current;
+        }
+    } catch (err) {
+        console.error("Failed to load framework types:", err);
+    }
+}
+
+/** Handles framework type selection changes. */
+function onFrameworkTypeChange() {
+    previewDiscoveredPaths();
+}
+
+/** Opens the add-framework-type modal. */
+function openAddFrameworkTypeModal() {
+    const modal = document.getElementById("addFrameworkTypeModal");
+    const labelEl = document.getElementById("new_framework_label");
+    if (labelEl) labelEl.value = "";
+    onNewFrameworkLanguageChange();
+    if (modal) modal.style.display = "block";
+}
+
+/** Closes the add-framework-type modal. */
+function closeAddFrameworkTypeModal() {
+    const modal = document.getElementById("addFrameworkTypeModal");
+    if (modal) modal.style.display = "none";
+}
+
+/** Saves a new custom framework type and selects it in the dropdown. */
+async function saveNewFrameworkType() {
+    const label = document.getElementById("new_framework_label")?.value?.trim();
+    if (!label) {
+        showAlert("Please enter a framework display name.");
+        return;
+    }
+
+    const payload = {
+        label,
+        language: document.getElementById("new_framework_language")?.value || "java",
+        featureExt: document.getElementById("new_framework_feature_ext")?.value?.trim() || ".feature",
+        stepDefExt: document.getElementById("new_framework_step_ext")?.value?.trim() || ".java",
+        pageObjectExt: document.getElementById("new_framework_page_ext")?.value?.trim() || ".java",
+    };
+
+    try {
+        const resp = await fetch("/framework/templates", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+        });
+        const data = await resp.json();
+        if (!resp.ok || data.error) {
+            showAlert(data.error || "Failed to add framework type.");
+            return;
+        }
+
+        const newKey = data.template?.key;
+        await refreshFrameworkTypeOptions(newKey);
+        closeAddFrameworkTypeModal();
+        previewDiscoveredPaths();
+        showAlert(data.message || "Framework type added.");
+    } catch (err) {
+        console.error("Failed to save framework type:", err);
+        showAlert("Failed to add framework type.");
+    }
+}
+
+/** Collects framework-related checkbox and input values from the settings form. */
+function getFrameworkSettingsPayload() {
+    return {
+        frameworkEnabled: document.getElementById("framework_enabled")?.checked || false,
+        frameworkType: document.getElementById("framework_type")?.value || "cucumber-java-selenium",
+        frameworkRepoPath: document.getElementById("framework_repo_path")?.value || "",
+        frameworkReuseSteps: document.getElementById("framework_reuse_steps")?.checked ?? true,
+        frameworkCustomContext: document.getElementById("framework_custom_context")?.value || "",
+    };
+}
+
+/** Builds HTML chips for auto-discovered framework paths. */
+function renderDiscoveredPathsHtml(discovered) {
+    if (!discovered) return "";
+    const items = [];
+    if (discovered.featurePath) items.push({ label: "Features", value: discovered.featurePath });
+    if (discovered.stepDefPath) items.push({ label: "Steps", value: discovered.stepDefPath });
+    if (discovered.pageObjectPath) items.push({ label: "Pages", value: discovered.pageObjectPath });
+    if (discovered.basePackage) items.push({ label: "Package", value: discovered.basePackage });
+    if (!items.length) return "";
+    return `<div class="detected-paths">${items.map((item) =>
+        `<span class="path-chip"><strong>${item.label}</strong><span>${escapeHtml(item.value)}</span></span>`
+    ).join("")}</div>`;
+}
+
+/** Calls the server to discover framework paths and updates the settings info panel. */
+async function previewDiscoveredPaths() {
+    const repoPath = document.getElementById("framework_repo_path")?.value?.trim();
+    const frameworkType = document.getElementById("framework_type")?.value;
+    const infoEl = document.getElementById("frameworkDiscoveredInfo");
+    if (!infoEl || !repoPath) {
+        if (infoEl) infoEl.innerHTML = "";
+        return;
+    }
+
+    try {
+        const resp = await fetch("/framework/discover-paths", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ repoPath, frameworkType }),
+        });
+        const data = await resp.json();
+        if (resp.ok && data.discovered) {
+            infoEl.innerHTML = renderDiscoveredPathsHtml(data.discovered);
+        } else {
+            infoEl.textContent = data.error || "";
+        }
+    } catch (err) {
+        console.error("Path discovery failed:", err);
+    }
+}
+
+/** Loads and displays framework index status for the selected project. */
+async function loadFrameworkStatus() {
+    const projectName = document.getElementById("projectSelect")?.value;
+    const badge = document.getElementById("frameworkStatusBadge");
+    const info = document.getElementById("frameworkIndexInfo");
+    if (!projectName || !badge) return;
+
+    try {
+        const resp = await fetch(`/framework/status?project_name=${encodeURIComponent(projectName)}`);
+        const data = await resp.json();
+        if (data.error) {
+            badge.textContent = "Framework: N/A";
+            badge.className = "framework-status-badge";
+            if (info) info.textContent = "";
+            return;
+        }
+
+        if (data.enabled) {
+            if (data.indexed) {
+                const rag = data.ragChunkCount || 0;
+                const ast = data.astStepCount || 0;
+                badge.textContent = `Framework: ${data.featureCount}F / ${data.totalSteps}S / RAG:${rag}`;
+                badge.className = "framework-status-badge indexed";
+                if (info) {
+                    info.textContent = (
+                        `Last synced: ${data.syncedAt || "unknown"} | `
+                        + `${data.stepDefCount} step files, ${data.pageObjectCount} pages | `
+                        + `AST: ${ast} steps, RAG: ${rag} chunks`
+                    );
+                }
+            } else {
+                badge.textContent = "Framework: Not synced";
+                badge.className = "framework-status-badge enabled";
+                if (info) info.textContent = "Framework is indexed automatically when you click Generate.";
+            }
+        } else {
+            badge.textContent = "Framework: Off";
+            badge.className = "framework-status-badge";
+            if (info) info.textContent = "";
+        }
+    } catch (err) {
+        console.error("Failed to load framework status:", err);
+    }
+}
+
+/** Triggers a full framework index sync for the selected project. */
+async function syncFramework() {
+    const projectName = document.getElementById("projectSelect")?.value;
+    if (!projectName) {
+        showAlert("Please select a project first.");
+        return;
+    }
+
+    startSpinner();
+    try {
+        const resp = await fetch("/framework/sync", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ project_name: projectName, full_sync: true }),
+        });
+        const data = await resp.json();
+        if (!resp.ok || data.error) {
+            showAlert(data.error || "Framework sync failed.");
+            return;
+        }
+        showAlert(data.message || "Framework synced successfully.");
+        await loadFrameworkStatus();
+    } catch (err) {
+        console.error(err);
+        showAlert("Framework sync failed. Check repo path in settings.");
+    } finally {
+        endSpinner();
+    }
+}
+
+// --- Test generation ---
+
+/** Writes LLM output to the panel, switches to the generation tab, and scrolls it into view. */
+function displayGenerationOutput(message) {
+    const outputBox = document.getElementById("rightTextBox");
+    if (!outputBox) return false;
+
+    const text = (message == null) ? "" : String(message);
+    outputBox.value = text;
+    switchAppTab("generation");
+    outputBox.scrollTop = 0;
+    outputBox.focus();
+    outputBox.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    return text.trim().length > 0;
+}
+
+/** Shows the generation progress bar (current = completed count, total = story count). */
+function showGenerationProgress(current, total, storyLabel) {
+    const panel = document.getElementById("generationProgressPanel");
+    const label = document.getElementById("generationProgressLabel");
+    const percentEl = document.getElementById("generationProgressPercent");
+    const bar = document.getElementById("generationProgressBar");
+    const track = document.getElementById("generationProgressTrack");
+    const storyEl = document.getElementById("generationProgressStory");
+    const overlayText = document.getElementById("overlayProgressText");
+
+    if (!panel || !label || !bar) return;
+
+    const safeTotal = Math.max(1, total);
+    const pct = Math.round((current / safeTotal) * 100);
+    const activeIndex = Math.min(current + 1, safeTotal);
+    const statusText = current >= safeTotal
+        ? `Completed ${safeTotal}/${safeTotal} stories`
+        : `Generating story ${activeIndex}/${safeTotal}…`;
+
+    panel.hidden = false;
+    label.innerHTML = `<i class="bi bi-stars"></i> ${statusText}`;
+    if (percentEl) percentEl.textContent = `${pct}%`;
+    bar.style.width = `${pct}%`;
+    if (track) track.setAttribute("aria-valuenow", String(pct));
+    if (storyEl) {
+        storyEl.textContent = storyLabel
+            ? (current >= safeTotal ? `Last: ${storyLabel}` : storyLabel)
+            : "";
+    }
+    if (overlayText) {
+        overlayText.textContent = storyLabel
+            ? `${statusText} — ${storyLabel}`
+            : statusText;
+    }
+}
+
+/** Hides the generation progress bar and clears overlay progress text. */
+function hideGenerationProgress() {
+    const panel = document.getElementById("generationProgressPanel");
+    const bar = document.getElementById("generationProgressBar");
+    const overlayText = document.getElementById("overlayProgressText");
+    if (panel) panel.hidden = true;
+    if (bar) bar.style.width = "0%";
+    if (overlayText) overlayText.textContent = "";
+}
+
+/** Returns common generation request fields from the UI. */
+function getGenerationOptions() {
     const scenariosCheckbox = document.querySelector('input[name="scenario"]:checked');
     const codeCheckbox = document.querySelector('input[name="code"]:checked');
-    const context = document.getElementById("txtcontext").value;
-    const prmopt = document.getElementById("txtPrompt").value;
-    const projectName = document.getElementById('projectSelect').value;
-    const modelProvider = document.getElementById("llmSelect").value; // or however you select it
-     // Determine the boolean values for the checkboxes
-    const scenario = scenariosCheckbox ? true : false;
-    const code = codeCheckbox ? true : false;
-    let checkboxes = document.querySelectorAll("#editableDiv input");
-    let storynames = document.querySelectorAll("#editableDiv span");
-    let selectedStories = [];
-   
-    
+    return {
+        context: document.getElementById("txtcontext")?.value || "",
+        prompt: document.getElementById("txtPrompt")?.value || "",
+        projectName: document.getElementById("projectSelect")?.value,
+        modelProvider: document.getElementById("llmSelect")?.value,
+        scenario: !!scenariosCheckbox,
+        code: !!codeCheckbox,
+    };
+}
+
+/** Validates generation options; returns error message or null. */
+function validateGenerationOptions(opts) {
+    if (!opts.projectName) return "Please select a project in Settings.";
+    if (!opts.context.trim()) return "Please set Context (click Context button) before generating.";
+    return null;
+}
+
+/** POST one story to /generate_one_story. */
+async function fetchOneStoryGeneration(storyLabel, opts, reset) {
+    const response = await fetch("/generate_one_story", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+            model_provider: opts.modelProvider,
+            project_name: opts.projectName,
+            story_label: storyLabel,
+            scenario: opts.scenario,
+            code: opts.code,
+            context: opts.context,
+            prompt: opts.prompt,
+            reset: reset,
+        }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || data.error) {
+        throw new Error(data.message || data.error || `Request failed (${response.status})`);
+    }
+    if (!data.message || String(data.message).trim() === "") {
+        throw new Error(`Empty output for ${storyLabel}`);
+    }
+    return data;
+}
+
+/** POST single inline story content to /single_scenarios. */
+async function fetchSingleStoryGeneration(content, opts) {
+    const response = await fetch("/single_scenarios", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+            model_provider: opts.modelProvider,
+            project_name: opts.projectName,
+            content,
+            scenario: opts.scenario,
+            code: opts.code,
+            context: opts.context,
+            prompt: opts.prompt,
+        }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || data.error) {
+        throw new Error(data.message || data.error || `Request failed (${response.status})`);
+    }
+    if (!data.message || String(data.message).trim() === "") {
+        throw new Error("Generation completed but returned empty output.");
+    }
+    return data;
+}
+
+/** Generates stories sequentially with n/n progress updates. */
+async function runSequentialGeneration(storyLabels, outputBox) {
+    const opts = getGenerationOptions();
+    const err = validateGenerationOptions(opts);
+    if (err) {
+        showAlert(err);
+        return;
+    }
+    if (!storyLabels.length) {
+        showAlert("Please select at least one user story.");
+        return;
+    }
+    if (generationInProgress) {
+        showAlert("Generation already in progress. Please wait.");
+        return;
+    }
+
+    const total = storyLabels.length;
+    generationInProgress = true;
+    switchAppTab("generation");
+    outputBox.value = "";
+    showGenerationProgress(0, total, storyLabels[0]);
+    startSpinner();
+
+    let combined = "";
+
+    try {
+        for (let i = 0; i < total; i++) {
+            const label = storyLabels[i];
+            showGenerationProgress(i, total, label);
+
+            const data = await fetchOneStoryGeneration(label, opts, i === 0);
+            combined += (combined ? "\n" : "") + data.message;
+            outputBox.value = combined;
+            outputBox.scrollTop = outputBox.scrollHeight;
+            showGenerationProgress(i + 1, total, label);
+        }
+
+        displayGenerationOutput(combined);
+        hide_displayExportButton("display");
+        enableReviewChangesButton(true);
+    } catch (error) {
+        console.error("Error generating scenarios:", error);
+        if (combined) {
+            outputBox.value = combined;
+        } else {
+            outputBox.value = "";
+        }
+        showAlert(error.message || "Failed to generate scenarios.");
+    } finally {
+        generationInProgress = false;
+        hideGenerationProgress();
+        endSpinner();
+    }
+}
+
+/** Posts selected multi-story checkboxes to generate scenarios and code. */
+async function getSelectedStories() {
+    const checkboxes = document.querySelectorAll("#editableDiv .story-list-item input[type='checkbox']");
+    const storynames = document.querySelectorAll("#editableDiv .story-label");
+    const selectedStories = [];
+
     checkboxes.forEach((checkbox, index) => {
-        if (checkbox.checked) {
+        if (checkbox.checked && storynames[index]) {
             selectedStories.push(storynames[index].textContent);
         }
     });
-    
-    console.log(selectedStories);  // You can handle the selected stories as needed
-    // alert(`Selected stories: ${JSON.stringify(selectedStories)}`);
-    document.getElementById("rightTextBox").value="";
-    startSpinner();
-    fetch('/generateMulti_scenarios', {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ model_provider:modelProvider,project_name:projectName,selectedStories:selectedStories,scenario: scenario, code: code,context:context,prompt:prmopt})
-    })
-    .then(response => response.json())
-        .then(data => {
-            if (data.error) {
-                endSpinner();
-                alert(data.message);
-            } else {
-                document.getElementById("rightTextBox").value = data.message;
-                hide_displayExportButton("display")
-                endSpinner();
-            }
-        })
-    
+
+    const outputBox = document.getElementById("rightTextBox");
+    await runSequentialGeneration(selectedStories, outputBox);
 }
-        
 
+/** Generates BDD scenarios for single or multi story mode. */
+async function generateScenarios() {
+    const selectedValue = document.querySelector('input[name="rdOptions"]:checked')?.value;
+    if (selectedValue === 'SingleStory') {
+        const content = document.getElementById("editableDiv")?.innerText?.trim();
+        const outputBox = document.getElementById("rightTextBox");
+        const opts = getGenerationOptions();
+        const err = validateGenerationOptions(opts);
 
-
-function generateScenarios() {
-    let selectedValue = document.querySelector('input[name="rdOptions"]:checked')?.value;
-    console.log(selectedValue)
-        if(selectedValue==='SingleStory'){
-            const content = editableDiv.innerText;
-            const projectName = document.getElementById("projectSelect").value;
-            const scenariosCheckbox = document.querySelector('input[name="scenario"]:checked');
-            const codeCheckbox = document.querySelector('input[name="code"]:checked');
-            const context = document.getElementById("txtcontext").value;
-            const prmopt = document.getElementById("txtPrompt").value;
-            const modelProvider = document.getElementById("llmSelect").value; // or however you select it
-            // Determine the boolean values for the checkboxes
-            const scenario = scenariosCheckbox ? true : false;
-            const code = codeCheckbox ? true : false;
-            //  if(!context){
-            //     alert("Context should not be empty");
-            //  }
-            if (!content) {
-                endSpinner();
-                alert("Please fetch a story first.");
-                return;
-            }
-            document.getElementById("rightTextBox").value = "";
-            startSpinner();
-            fetch('/single_scenarios', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({model_provider:modelProvider, project_name:projectName, content: content ,scenario: scenario, code: code,context:context,prompt:prmopt})
-            })
-            .then(response => response.json())
-            .then(data => {
-                if (data.error) {
-                    endSpinner();
-                    alert(data.message);
-                } else {
-                    document.getElementById("rightTextBox").value = data.message;
-                    hide_displayExportButton("display")
-                    endSpinner();
-                }
-
-
-            })
-            .catch(error => {
-                console.error('Error generating scenarios:', error);
-                endSpinner();
-                alert('Failed to generate scenarios.');
-            });
-        }else{
-            getSelectedStories();
+        if (err) {
+            showAlert(err);
+            return;
         }
-}
+        if (!content) {
+            showAlert("Please fetch a story first.");
+            return;
+        }
+        if (generationInProgress) {
+            showAlert("Generation already in progress. Please wait.");
+            return;
+        }
 
+        generationInProgress = true;
+        switchAppTab("generation");
+        outputBox.value = "";
+        showGenerationProgress(0, 1, "Single story");
+        startSpinner();
 
-// function impactAnalysisModelGenerate() {
-//             const content = document.getElementById("impact-text-content").value;
-//             const analysisReport=document.getElementById("impact-text-defect").value;
-//             const projectName = document.getElementById("projectSelect").value;
-//             const modelProvider = document.getElementById("llmSelect").value; // or however you select it
-//             if (!content) {
-//                 alert("Please describe your defect");
-//                 return;
-//             }
-//             startSpinner();
-//             fetch('/analyze_defect', {
-//                 method: 'POST',
-//                 headers: {
-//                     'Content-Type': 'application/json'
-//                 },
-//                 body: JSON.stringify({model_provider:modelProvider, project_name:projectName, content: content})
-//             })
-//             .then(response => response.json())
-//             .then(data => {
-//                 if (data.error) {
-//                     endSpinner();
-//                     alert(data.message);
-//                 } else {
-//                     document.getElementById("impact-text-defect").value = data.message;
-//                     hide_displayExportButton("display")
-//                     endSpinner();
-//                 }
-//             })
-//             .catch(error => {
-//                 console.error('Error generating scenarios:', error);
-//                 endSpinner();
-//                 alert('Failed to generate scenarios.');
-//             });
-//  }
-
-
-function impactAnalysisModelGenerate() {
-  const contentEl = document.getElementById("impact-text-content");
-  const reportEl  = document.getElementById("impact-text-defect");
-  const projectEl = document.getElementById("projectSelect");
-  const llmEl     = document.getElementById("llmSelect");
-
-  if (!contentEl || !reportEl || !projectEl || !llmEl) {
-    alert("Missing required form elements. Please check element IDs.");
-    return;
-  }
-
-  const content = contentEl.value.trim();
-  const projectName = projectEl.value;
-  const modelProvider = llmEl.value;
-
-  if (!content) {
-    alert("Please describe your defect");
-    return;
-  }
-
-  startSpinner();
-
-  fetch('/analyze_defect', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      model_provider: modelProvider,
-      project_name: projectName,
-      content
-    })
-  })
-  .then(async (response) => {
-    // Robust JSON handling even if server returns non-JSON on errors
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok || payload.error) {
-      const msg = payload.message || `Request failed (${response.status})`;
-      throw new Error(msg);
+        try {
+            showGenerationProgress(0, 1, content.split("\n")[0] || "Single story");
+            const data = await fetchSingleStoryGeneration(content, opts);
+            outputBox.value = data.message;
+            showGenerationProgress(1, 1, content.split("\n")[0] || "Single story");
+            displayGenerationOutput(data.message);
+            hide_displayExportButton("display");
+            enableReviewChangesButton(true);
+        } catch (error) {
+            console.error('Error generating scenarios:', error);
+            outputBox.value = "";
+            showAlert(error.message || 'Failed to generate scenarios.');
+        } finally {
+            generationInProgress = false;
+            hideGenerationProgress();
+            endSpinner();
+        }
+    } else {
+        await getSelectedStories();
     }
-    return payload;
-  })
-  .then(({ message }) => {
-    // Update the textarea's value safely
-    reportEl.value = (typeof message === 'string')
-      ? message
-      : JSON.stringify(message, null, 2); // in case backend returns an object
-    hide_displayExportButton("display");
-  })
-  .catch((error) => {
-    console.error('Error generating scenarios:', error);
-    alert(error.message || 'Failed to generate scenarios.');
-  })
-  .finally(() => {
-    endSpinner();
-  });
 }
 
+// --- Impact analysis ---
 
+/** Updates the impact analysis progress bar. */
+function showImpactProgress(step, detail) {
+    const panel = document.getElementById("impactProgressPanel");
+    const label = document.getElementById("impactProgressLabel");
+    const bar = document.getElementById("impactProgressBar");
+    const detailEl = document.getElementById("impactProgressDetail");
+    const pctEl = document.getElementById("impactProgressPercent");
+    const steps = [
+        { pct: 15, text: "Fetching user stories from Jira…" },
+        { pct: 45, text: "Matching automation test cases…" },
+        { pct: 75, text: "Running AI impact analysis…" },
+        { pct: 100, text: "Analysis complete" },
+    ];
+    const current = steps[Math.min(step, steps.length - 1)];
+    const statusText = (detail && !String(detail).startsWith("JQL:"))
+        ? detail
+        : current.text;
 
+    if (panel) panel.hidden = false;
+    if (label) label.innerHTML = `<i class="bi bi-search"></i> ${statusText}`;
+    if (bar) bar.style.width = `${current.pct}%`;
+    if (pctEl) pctEl.textContent = `${current.pct}%`;
+    if (detailEl) {
+        detailEl.textContent = (detail && String(detail).startsWith("JQL:")) ? detail : "";
+    }
+    const overlayText = document.getElementById("overlayProgressText");
+    if (overlayText) overlayText.textContent = statusText;
+}
 
+/** Hides the impact analysis progress bar. */
+function hideImpactProgress() {
+    const panel = document.getElementById("impactProgressPanel");
+    const bar = document.getElementById("impactProgressBar");
+    if (panel) panel.hidden = true;
+    if (bar) bar.style.width = "0%";
+}
 
+/** Loads JQL and story count from the server for the active project. */
+async function loadImpactPreview() {
+    const projectName = getActiveProjectName();
+    const jqlEl = document.getElementById("impact-jql-query");
+    const countEl = document.getElementById("impact-story-count");
 
+    if (!projectName) {
+        if (countEl) countEl.textContent = "Select a project in Settings.";
+        return;
+    }
 
+    if (countEl) countEl.textContent = "Loading stories from Jira…";
 
+    try {
+        const resp = await fetch(`/impact/preview?project_name=${encodeURIComponent(projectName)}`);
+        const data = await resp.json();
+        if (!resp.ok || data.error) {
+            throw new Error(data.message || "Failed to load JQL preview");
+        }
+        if (jqlEl && !jqlEl.dataset.userEdited) {
+            jqlEl.value = data.jql_query || "";
+        }
+        if (countEl) {
+            const cap = data.jira_fetch_cap || 500;
+            let msg = `${data.story_count ?? 0} user stories in scope (from Jira)`;
+            if ((data.story_count ?? 0) >= cap) {
+                msg += ` — Jira fetch limit is ${cap}; narrow JQL if stories are missing`;
+            }
+            countEl.textContent = msg;
+        }
+    } catch (err) {
+        if (countEl) countEl.textContent = err.message || "Could not load Jira story count.";
+    }
+}
+
+/** Fetch with optional timeout (ms). Throws on timeout or network error. */
+async function fetchWithTimeout(url, options = {}, timeoutMs = 180000) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        return await fetch(url, { ...options, signal: controller.signal });
+    } catch (err) {
+        if (err.name === "AbortError") {
+            throw new Error("Request timed out. Try a narrower JQL query or shorter defect text.");
+        }
+        throw err;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+/** Sends defect + JQL to the server and fills the impact analysis report. */
+async function impactAnalysisModelGenerate() {
+    const contentEl = document.getElementById("impact-text-content");
+    const reportEl = document.getElementById("impact-text-defect");
+    const jqlEl = document.getElementById("impact-jql-query");
+    const btn = document.getElementById("btnImpactAnalyse");
+    const opts = getGenerationOptions();
+
+    if (!contentEl || !reportEl) {
+        showAlert("Missing required form elements.");
+        return;
+    }
+
+    const content = contentEl.value.trim();
+    const jqlQuery = jqlEl?.value?.trim() || "";
+
+    const err = validateGenerationOptions(opts);
+    if (err) {
+        showAlert(err);
+        return;
+    }
+    if (!content) {
+        showAlert("Please describe the defect.");
+        return;
+    }
+    if (!jqlQuery) {
+        showAlert("JQL query is empty. Set it in Settings or enter a query above.");
+        return;
+    }
+
+    if (generationInProgress) {
+        showAlert("Another operation is in progress. Please wait.");
+        return;
+    }
+
+    generationInProgress = true;
+    if (btn) btn.disabled = true;
+    reportEl.value = "";
+    showImpactProgress(0, jqlQuery);
+    startSpinner("Fetching user stories and running impact analysis…");
+
+    let progressTimer = null;
+    let statusTimer = null;
+    let statusStep = 0;
+    const statusMessages = [
+        "Fetching user stories from Jira…",
+        "Matching automation test cases…",
+        "Running AI impact analysis (typically 30–90 seconds)…",
+    ];
+
+    try {
+        progressTimer = setInterval(() => {
+            const bar = document.getElementById("impactProgressBar");
+            if (!bar) return;
+            const w = parseFloat(bar.style.width) || 15;
+            if (w < 85) bar.style.width = `${Math.min(w + 1.5, 85)}%`;
+        }, 600);
+
+        statusTimer = setInterval(() => {
+            statusStep = Math.min(statusStep + 1, statusMessages.length - 1);
+            showImpactProgress(statusStep, statusMessages[statusStep]);
+        }, 12000);
+
+        showImpactProgress(0, `JQL: ${jqlQuery}`);
+
+        const response = await fetchWithTimeout("/analyze_defect", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                model_provider: opts.modelProvider,
+                project_name: opts.projectName,
+                content,
+                jql_query: jqlQuery,
+            }),
+        }, 180000);
+
+        showImpactProgress(2, "Processing AI recommendations…");
+
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok || payload.error) {
+            throw new Error(payload.message || `Request failed (${response.status})`);
+        }
+
+        showImpactProgress(3, payload.meta
+            ? `Fetched ${payload.meta.stories_total} stories · detailed mapping for top ${payload.meta.stories_detailed} · ${payload.meta.stories_with_tests} with linked tests`
+            : "Done");
+
+        reportEl.value = typeof payload.message === "string"
+            ? payload.message
+            : JSON.stringify(payload.message, null, 2);
+        switchAppTab("impact");
+        reportEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    } catch (error) {
+        console.error("Impact analysis failed:", error);
+        showAlert(error.message || "Failed to run impact analysis.");
+    } finally {
+        if (progressTimer) clearInterval(progressTimer);
+        if (statusTimer) clearInterval(statusTimer);
+        generationInProgress = false;
+        if (btn) btn.disabled = false;
+        setTimeout(hideImpactProgress, 1200);
+        endSpinner();
+    }
+}
+
+// --- Generation UI state ---
+
+/** Updates story button label and clears content when single/multi mode changes. */
 function updateButtons() {
     let selectedValue = document.querySelector('input[name="rdOptions"]:checked')?.value;
- 
+
     if(selectedValue==='SingleStory'){
         document.getElementById("btnUserStory").textContent = "Get User Story"
         document.getElementById("txtStoryID").disabled = false;
@@ -356,142 +895,245 @@ function updateButtons() {
          document.getElementById("btnUserStory").textContent = "Get All User Stories"
          document.getElementById("txtStoryID").disabled = false;
          refreshContent()
-        
+
     }
 }
 
+/** Clears story list, output text, and export controls. */
 function refreshContent() {
     document.getElementById("editableDiv").innerHTML = "";
+    showStoryCheckAll(false);
     document.getElementById("rightTextBox").value = "";
     document.getElementById("codebox").checked = false;
     document.getElementById("txtStoryID").value = "";
-    hide_displayExportButton("hide")
+    hide_displayExportButton("hide");
+    hideGenerationProgress();
+    pendingFrameworkChanges = null;
+    enableReviewChangesButton(false);
 }
 
-function toggleDropdown() {
-    document.getElementById("exportDropdown").classList.toggle("show");
+/** Clears generation panel fields via refreshContent. */
+function clearGenerationValues() {
+    refreshContent();
 }
 
-function getItemName(event){
-    event.preventDefault();
-    let itemName = event.target.textContent;
-    alert(itemName);
-    document.getElementById("selectedItem").innerText="Selected Item : " + itemName;
+// --- App navigation & modals ---
+
+/** Switches the active main app tab panel and nav button. */
+function switchAppTab(tabId) {
+    document.querySelectorAll('.app-tab-panel').forEach(p => p.classList.remove('active'));
+    document.querySelectorAll('.app-nav-tab').forEach(t => t.classList.remove('active'));
+    document.getElementById('tab-panel-' + tabId)?.classList.add('active');
+    document.getElementById('tab-btn-' + tabId)?.classList.add('active');
+    if (tabId === 'impact') {
+        loadImpactPreview();
+    }
 }
 
-window.onclick = function(event) {
-if (!event.target.matches('.dropbtn')) {
-   let dropdowns = document.getElementsByClassName("dropdown-content");
-   for (let i = 0; i < dropdowns.length; i++) {
-       let openDropdown = dropdowns[i];
-       if (openDropdown.classList.contains('show')) {
-           openDropdown.classList.remove('show');
-       }
-   }
-}
+/** Opens the Impact Analysis tab. */
+function openImpactAnalysis() {
+    switchAppTab('impact');
 }
 
-let progress =0;
-function updateProgress() {
-if(progress < 100) {
-progress +=10;
-document.getElementById("progressbar").style.width=progress+"%";
-}
-}
-
+/** Opens the project settings modal. */
 function openSettingModal() {
     document.getElementById("settingModal").style.display = "block";
-//    window.location.href = "/settings";
+    refreshFrameworkTypeOptions();
 }
+
+/** Closes the project settings modal. */
 function closeSettingModal() {
    document.getElementById("settingModal").style.display = "none";
 }
 
-function saveAndClose() {
-   let data = {
-       jiraUrl: document.getElementById("txtJiraUrl").value,
-       jiraEmail: document.getElementById("txtJiraEmail").value,
-       jiraAPIkey: document.getElementById("txtAPIKey").value,
-       jiraQuery: document.getElementById("txtJiraQuery").value,
-       llmName: document.getElementById("txtLLM").value,
-       llmKey: document.getElementById("txtLLMKey").value,
-       githubToken: document.getElementById("txtGitHubToken").value,
-       repositoryName: document.getElementById("txtRepositoryName").value,
-       outputPath: document.getElementById("txtOutputPath").value
-   };
-   console.log("Saved Data:", data);
-   closeSettingModal();
+// --- Context & prompts ---
+
+const DEFAULT_CONTEXT = "You are an expert Test Automation Engineer with strong BDD and framework design skills.";
+const DEFAULT_PROMPT = `Create BDD scenario outlines with Examples for the user story. Keep scenarios clear, concise, and free of duplicates.
+
+Use this structure:
+Feature: [Feature Name]
+  Short description of the feature.
+
+Scenario Outline: [Scenario Name]
+  Given [precondition]
+  When [action]
+  Then [expected result]
+
+Examples:
+  | parameter_1 | parameter_2 |
+  | value_1     | value_2     |
+
+Cover positive, negative, and boundary cases from the acceptance criteria.`;
+
+const PROMPT_TEMPLATES = {
+    bdd: DEFAULT_PROMPT,
+    "bdd-code": `Generate complete BDD automation for the user story:
+1. Gherkin Feature file with Scenario Outlines and Examples
+2. Step definition code matching the existing framework style
+3. Page object classes for UI interactions
+
+Reuse existing steps where possible. Cover all acceptance criteria.`,
+    manual: `Create manual functional test cases for the user story.
+
+For each test case include:
+- Test Case ID and title
+- Preconditions
+- Steps (numbered)
+- Expected result
+
+Cover positive, negative, and edge cases. Do not generate automation code.`,
+};
+
+/** Returns the localStorage key for context/prompt scoped to the active project. */
+function contextStorageKey() {
+    const project = getActiveProjectName() || "default";
+    return `genai_context_prompt_${project}`;
 }
 
-
-function openContextModal() {
-   document.getElementById("contextModal").style.display = "block";
+/** Updates character count labels for context and prompt textareas. */
+function updateContextCharCounts() {
+    const ctx = document.getElementById("txtcontext");
+    const prm = document.getElementById("txtPrompt");
+    const ctxCount = document.getElementById("contextCharCount");
+    const prmCount = document.getElementById("promptCharCount");
+    if (ctxCount && ctx) ctxCount.textContent = `${ctx.value.length} chars`;
+    if (prmCount && prm) prmCount.textContent = `${prm.value.length} chars`;
 }
 
-function openImpactAnalysis() {
-   document.getElementById("ImpactAnalysisModal").style.display = "block";
+/** Loads context and prompt from server, localStorage, or defaults into the modal fields. */
+async function loadContextPromptFromStorage() {
+    const ctxEl = document.getElementById("txtcontext");
+    const prmEl = document.getElementById("txtPrompt");
+    if (!ctxEl || !prmEl) return;
+
+    const projectName = getActiveProjectName();
+    let serverContext = window.SERVER_CONTEXT_PROMPT || null;
+
+    if (projectName) {
+        try {
+            const resp = await fetch(`/context-prompt?project_name=${encodeURIComponent(projectName)}`);
+            if (resp.ok) {
+                const data = await resp.json();
+                if (data.context || data.prompt) {
+                    serverContext = data;
+                }
+            }
+        } catch {
+            /* use embedded or local defaults */
+        }
+    }
+
+    if (serverContext?.context) {
+        ctxEl.value = serverContext.context;
+        prmEl.value = serverContext.prompt || DEFAULT_PROMPT;
+    } else {
+        try {
+            const saved = JSON.parse(localStorage.getItem(contextStorageKey()) || "null");
+            if (saved?.context) {
+                ctxEl.value = saved.context;
+                prmEl.value = saved.prompt || DEFAULT_PROMPT;
+            } else {
+                ctxEl.value = DEFAULT_CONTEXT;
+                prmEl.value = DEFAULT_PROMPT;
+            }
+        } catch {
+            ctxEl.value = DEFAULT_CONTEXT;
+            prmEl.value = DEFAULT_PROMPT;
+        }
+    }
+    updateContextCharCounts();
 }
+
+/** Opens the context and prompt configuration modal. */
+async function openContextModal() {
+    await loadContextPromptFromStorage();
+    document.getElementById("contextModal").style.display = "block";
+}
+
+/** Closes the context and prompt configuration modal. */
 function closeContextModal() {
-   document.getElementById("contextModal").style.display = "none";
+    document.getElementById("contextModal").style.display = "none";
 }
 
-function closeImpactContextModal() {
-   document.getElementById("ImpactAnalysisModal").style.display = "none";
-}
-function submitName() {
-   let name = document.getElementById("userContext").value;
-   if (name.trim() !== "") {
-       document.getElementById("output").innerText = "Hello, " + name + "!";
-       closeModal();
-   } else {
-       alert("Please enter a valid name.");
-   }
-}
-// Close the modal when clicking outside of it
-window.onclick = function(event) {
-   let modal = document.getElementById("myModal");
-   if (event.target === modal) {
-       closeModal();
-   }
+/** Clears context and prompt fields in the modal. */
+function clearContextFields() {
+    document.getElementById("txtcontext").value = "";
+    document.getElementById("txtPrompt").value = "";
+    updateContextCharCounts();
 }
 
-function toggleDropdown() {
-   document.querySelector(".custom-select").classList.toggle("active");
-}
-function selectOption(value) {
-   document.querySelector(".select-btn").innerText = value;
-   document.querySelector(".custom-select").classList.remove("active");
-}
-
-
-
-// function startProcess() {
-//     // Simulate an async operation (API call, database processing, etc.)
-//     setTimeout(() => {
-//         //alert("Hi")
-//         document.getElementById("overlay").style.display = "none";
- 
-//         // Show main content
-//         document.getElementById("content").classList.remove("d-none");
-//     }, 100); // Simulated 5-second process
-// }
-// window.onload=startProcess;
-
-
-function startSpinner() {
-    var overlay = document.getElementById("overlay");
-    overlay.style.display = 'flex'; // Show the spinner
+/** Resets context and prompt fields to built-in defaults. */
+function resetContextDefaults() {
+    document.getElementById("txtcontext").value = DEFAULT_CONTEXT;
+    document.getElementById("txtPrompt").value = DEFAULT_PROMPT;
+    updateContextCharCounts();
 }
 
+/** Applies a named prompt template to the prompt textarea. */
+function applyPromptTemplate(key) {
+    const template = PROMPT_TEMPLATES[key];
+    if (template) {
+        document.getElementById("txtPrompt").value = template;
+        updateContextCharCounts();
+    }
+}
+
+/** Validates and saves context/prompt to localStorage and the server. */
+async function saveContextModal() {
+    const context = document.getElementById("txtcontext").value.trim();
+    const prompt = document.getElementById("txtPrompt").value.trim();
+
+    if (!context) {
+        showAlert("Context cannot be empty. Describe the AI role.");
+        return;
+    }
+    if (!prompt) {
+        showAlert("Prompt cannot be empty. Add generation instructions.");
+        return;
+    }
+
+    try {
+        localStorage.setItem(contextStorageKey(), JSON.stringify({ context, prompt }));
+        const response = await fetch("/saveContext", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                project_name: getActiveProjectName(),
+                context,
+                prompt,
+            }),
+        });
+        const result = await response.json();
+        showAlert(result.message || "Context and prompt saved.");
+        closeContextModal();
+    } catch {
+        showAlert("Saved locally. Server sync unavailable.");
+        closeContextModal();
+    }
+}
+
+// --- Spinner ---
+
+/** Shows the loading overlay spinner. */
+function startSpinner(message) {
+    const overlay = document.getElementById("overlay");
+    const overlayText = document.getElementById("overlayProgressText");
+    if (overlay) overlay.style.display = 'flex';
+    if (overlayText && message) overlayText.textContent = message;
+}
+
+/** Hides the loading overlay spinner after a short delay. */
 function endSpinner() {
     setTimeout(function() {
-        overlay.style.display = 'none'; // Hide the spinner
-        // Add your content loading logic here
-    },100); // Adjust the timeout duration as needed
+        var overlay = document.getElementById("overlay");
+        if (overlay) overlay.style.display = 'none';
+    }, 100);
 }
 
+// --- Export ---
 
-
+/** Saves generated output to the local filesystem for the active project. */
 async function saveto_local() {
   const el = document.getElementById('projectSelect');
   const projectName = el && el.value ? el.value.trim() : '';
@@ -508,7 +1150,6 @@ async function saveto_local() {
       body: JSON.stringify({ project_name: projectName })
     });
 
-    // Attempt to parse JSON even for error responses
     let data = {};
     try { data = await resp.json(); } catch { /* ignore */ }
 
@@ -525,69 +1166,31 @@ async function saveto_local() {
   }
 }
 
-
+/** Saves generated output to GitHub for the active project. */
 async function saveto_github() {
+    const el = document.getElementById('projectSelect');
+    const projectName = el && el.value ? el.value.trim() : '';
+    if (!projectName) {
+        showAlert('Please select a project.');
+        return;
+    }
     const response = await fetch('/savetogithub', {
-        method: 'POST'
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ project_name: projectName })
     });
     const result = await response.json();
-    showAlert(result.message);
+    showAlert(result.message || result.error);
 }
 
+/** Displays a message in a browser alert dialog. */
 function showAlert(message) {
     alert(message);
 }
-async function saveContextModal(){
-    const response = await fetch('/saveContext', {
-        method: 'POST'
-    });
-    const result = await response.json();
-    showAlert(result.message);
-    closeContextModal()
-}
 
-//Testing Comment
-// async function saveSettingsModal(){
-//     try {
-//         const jira_url = document.getElementById("jira_url").value;
-//         const jira_email = document.getElementById("jira_email").value;
-//         const api_key = document.getElementById("api_key").value;
-//         const jira_query = document.getElementById("jira_query").value;
-//         const llm_txt = document.getElementById("llm_txt").value;
-//         const llm_key = document.getElementById("llm_key").value;
-//         const github_token = document.getElementById("github_token").value;
-//         const output_path = document.getElementById("output_path").value;
-//         const repository_name = document.getElementById("repository_name").value;
-//         const response = await fetch('/save_settings', {
-//             method: 'POST',
-//             headers: {
-//                 'Content-Type': 'application/json'
-//             },
-//             body: JSON.stringify({ jira_url: jira_url,
-//                 jira_email: jira_email,
-//                 api_key: api_key,
-//                 jira_query: jira_query,
-//                 llm_txt: llm_txt,
-//                 llm_key: llm_key,
-//                 github_token: github_token,
-//                 output_path: output_path,
-//                 repository_name:repository_name})
-//         });
+// --- Project settings ---
 
-//         const result = await response.json();
-//         console.log('Settings saved:', result);
-//         showAlert(result.message);
-//         closeSettingModal()
-//     } catch (error) {
-//         console.error('Error saving settings:', error);
-//         showAlert('Error saving settings:', error);
-    
-//     }
-// }
-
-//Implementation
-
-// Clears all project settings input fields for a new project
+/** Clears all project settings input fields for a new project. */
 function clearSettingsFields() {
     document.getElementById("jira_url").value = "";
     document.getElementById("jira_email").value = "";
@@ -603,17 +1206,24 @@ function clearSettingsFields() {
       document.getElementById("geminiApiKey").value = "";
     document.getElementById("geminiModel").value = "";
     document.getElementById("github_token").value = "";
+    document.getElementById("github_owner").value = "";
     document.getElementById("repository_name").value = "";
     document.getElementById("output_path").value = "";
+    document.getElementById("framework_enabled").checked = false;
+    document.getElementById("framework_type").value = "cucumber-java-selenium";
+    document.getElementById("framework_repo_path").value = "";
+    document.getElementById("framework_reuse_steps").checked = true;
+    document.getElementById("framework_custom_context").value = "";
+    const discoveredInfo = document.getElementById("frameworkDiscoveredInfo");
+    if (discoveredInfo) discoveredInfo.textContent = "";
 }
 
-// Called when user clicks "+" button to add new project
+/** Prompts for a new project name and adds it to the project dropdown. */
 function addProjectToDropdown() {
     let newProject = prompt("Enter new project name:");
     if (newProject) {
         let select = document.getElementById("projectSelect");
 
-        // Check if project already exists
         let exists = Array.from(select.options).some(option => option.value === newProject);
         if (exists) {
             alert("Project name already exists.");
@@ -622,48 +1232,30 @@ function addProjectToDropdown() {
             return;
         }
 
-        // Add new option to dropdown
         let option = document.createElement("option");
         option.value = newProject;
         option.text = newProject;
         select.add(option);
 
-        // Select the new project and clear settings to input new details
         select.value = newProject;
         clearSettingsFields();
     }
 }
 
-// function onProjectDropdownChange() {
-//     const projectName = document.getElementById('projectSelect').value;
-//     fetch(`/loadsettings?project_name=${encodeURIComponent(projectName)}`)
-//         .then(res => res.json())
-//         .then(data => {
-//             document.getElementById('jira_url').value = data.jiraurl || '';
-//             document.getElementById('jira_email').value = data.jiraemail || '';
-//             document.getElementById('api_key').value = data.apikey || '';
-//             document.getElementById('jira_query').value = data.jiraquery || '';
-//             document.getElementById("llm_txt").value = data.llmtxt || "";
-//             document.getElementById("llm_key").value = data.llmkey || "";
-//             document.getElementById("github_token").value = data.githubtoken || "";
-//             document.getElementById("repository_name").value = data.repositoryname || "";
-//             document.getElementById("output_path").value = data.outputpath || "";
-//         })
-//         .catch(err => {
-//             console.error("Failed to load project settings:", err);
-//             alert("Failed to load project settings");
-//         });
-// }
-
+/** Reloads the page with the selected project query param and clears generation UI. */
 function onProjectDropdownChange() {
     const projectName = document.getElementById('projectSelect').value;
     window.location.search = `?project=${encodeURIComponent(projectName)}`;
     refreshContent();
 }
 
+/** Persists Jira, LLM, GitHub, and framework settings for the selected project. */
 async function saveSettingsModal() {
     const projectName = document.getElementById("projectSelect").value;
     const llmSelect = document.getElementById("llmSelect").value;
+    const frameworkPayload = getFrameworkSettingsPayload();
+    let data;
+
     if (llmSelect.toLowerCase().includes("azure")){
         data = {
             project_name: projectName,
@@ -676,10 +1268,12 @@ async function saveSettingsModal() {
             azuremodel: document.getElementById("azureModel").value,
             azureapikey: document.getElementById("azureApiKey").value,
             githubtoken: document.getElementById("github_token").value,
+            githubowner: document.getElementById("github_owner").value,
             repositoryname: document.getElementById("repository_name").value,
-            outputpath: document.getElementById("output_path").value
-        }
-    }else if(llmSelect.toLowerCase().includes("openai")){
+            outputpath: document.getElementById("output_path").value,
+            ...frameworkPayload,
+        };
+    } else if(llmSelect.toLowerCase().includes("openai")){
         data = {
             project_name: projectName,
             jiraurl: document.getElementById("jira_url").value,
@@ -690,9 +1284,11 @@ async function saveSettingsModal() {
             openaimodel: document.getElementById("openAIModel").value,
             openaiapikey: document.getElementById("openAIApiKey").value,
             githubtoken: document.getElementById("github_token").value,
+            githubowner: document.getElementById("github_owner").value,
             repositoryname: document.getElementById("repository_name").value,
-            outputpath: document.getElementById("output_path").value
-        }
+            outputpath: document.getElementById("output_path").value,
+            ...frameworkPayload,
+        };
 
      } else{
         data = {
@@ -704,12 +1300,14 @@ async function saveSettingsModal() {
             geminimodel: document.getElementById("geminiModel").value,
             geminiapikey: document.getElementById("geminiApiKey").value,
             githubtoken: document.getElementById("github_token").value,
+            githubowner: document.getElementById("github_owner").value,
             repositoryname: document.getElementById("repository_name").value,
-            outputpath: document.getElementById("output_path").value
+            outputpath: document.getElementById("output_path").value,
+            ...frameworkPayload,
     };
 
     }
-    
+
     try {
         const response = await fetch("/save_settings", {
             method: "POST",
@@ -718,50 +1316,412 @@ async function saveSettingsModal() {
         });
         const result = await response.json();
         alert(result.message);
-         closeSettingModal()
+        closeSettingModal();
+        await loadFrameworkStatus();
     } catch (error) {
         console.error("Error saving settings:", error);
         alert("Error saving settings");
     }
 }
+
+/** Shows the LLM provider-specific settings fields for the selected provider. */
 function toggleLLMFields() {
   const llm = document.getElementById("llmSelect").value;
 
-  // Show only the selected LLM fields
   document.getElementById("azureFields").style.display = llm === "Azure" ? "block" : "none";
   document.getElementById("geminiFields").style.display = llm === "Gemini" ? "block" : "none";
   document.getElementById("openAIFields").style.display = llm === "OpenAI" ? "block" : "none";
 
-  refreshContent(); // Optional if you need to refresh something
+  refreshContent();
 }
 
-document.addEventListener('DOMContentLoaded', () => {
-  // Initialize visibility on page load
-  toggleLLMFields();
+// --- Framework change review ---
 
-  // Bind change event
-  document.getElementById("llmSelect")?.addEventListener("change", toggleLLMFields);
+/** Fetches a change plan from generated content and opens the review modal. */
+async function previewFrameworkChanges() {
+    const projectName = document.getElementById("projectSelect")?.value;
+    const content = document.getElementById("rightTextBox")?.value?.trim();
+    const storyHint = document.getElementById("editableDiv")?.innerText?.trim()
+        || document.getElementById("txtStoryID")?.value?.trim() || "";
 
-})
-
-
-
-document.getElementById('editableDiv').addEventListener('paste', function (e) {
-    e.preventDefault();
-    const clipboardData = e.clipboardData || window.clipboardData;
-    const htmlData = clipboardData.getData('text/html');
-    const textData = clipboardData.getData('text/plain');
-    if (htmlData) {
-        document.execCommand('insertHTML', false, htmlData);
-    } else {
-        document.execCommand('insertText', false, textData);
+    if (!content) {
+        showAlert("Generate test content first before reviewing changes.");
+        return;
     }
+
+    startSpinner();
+    try {
+        const resp = await fetch("/framework/preview-changes", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ project_name: projectName, content, story_hint: storyHint }),
+        });
+        const data = await resp.json();
+        if (!resp.ok || data.error) {
+            showAlert(data.error || "Failed to preview changes.");
+            return;
+        }
+
+        pendingFrameworkChanges = data;
+        renderChangesPreview(data);
+        await loadFrameworkHistory();
+        document.getElementById("changesReviewModal").style.display = "block";
+    } catch (err) {
+        console.error(err);
+        showAlert("Failed to analyze framework changes.");
+    } finally {
+        endSpinner();
+    }
+}
+
+/** Escapes HTML special characters for safe insertion into the DOM. */
+function escapeHtml(text) {
+    return String(text)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+}
+
+/** Converts unified diff text into an HTML table for display. */
+function renderDiffHtml(diffText) {
+    if (!diffText || !diffText.trim()) {
+        return '<div class="diff-empty">No diff available</div>';
+    }
+
+    const lines = diffText.split("\n");
+    let html = '<div class="diff-view"><table class="diff-table"><tbody>';
+    let lineNum = 0;
+
+    lines.forEach((line) => {
+        let rowClass = "diff-context";
+        let sign = " ";
+        let content = line;
+
+        if (line.startsWith("+++") || line.startsWith("---")) {
+            rowClass = "diff-file-header";
+            sign = line.charAt(0);
+            content = line.slice(1);
+        } else if (line.startsWith("@@")) {
+            rowClass = "diff-hunk-header";
+            sign = "@";
+            content = line;
+        } else if (line.startsWith("+")) {
+            rowClass = "diff-add";
+            sign = "+";
+            content = line.slice(1);
+            lineNum += 1;
+        } else if (line.startsWith("-")) {
+            rowClass = "diff-remove";
+            sign = "-";
+            content = line.slice(1);
+        } else if (line.startsWith(" ")) {
+            sign = " ";
+            content = line.slice(1);
+            lineNum += 1;
+        } else if (line) {
+            content = line;
+            lineNum += 1;
+        }
+
+        const gutter = rowClass === "diff-add" || rowClass === "diff-context"
+            ? String(lineNum)
+            : "";
+
+        html += `<tr class="${rowClass}">
+            <td class="diff-gutter">${escapeHtml(gutter)}</td>
+            <td class="diff-sign">${escapeHtml(sign)}</td>
+            <td class="diff-line">${escapeHtml(content)}</td>
+        </tr>`;
+    });
+
+    html += "</tbody></table></div>";
+    return html;
+}
+
+/** Returns framework file changes that are not rejected in the review UI. */
+function getAcceptedChanges() {
+    if (!pendingFrameworkChanges?.changes?.length) return [];
+    return pendingFrameworkChanges.changes.filter((c) => c.reviewStatus !== "rejected");
+}
+
+/** Updates accept/reject counts and enables apply/PR buttons in the review modal. */
+function updateChangesSelectionUI() {
+    const changes = pendingFrameworkChanges?.changes || [];
+    const accepted = changes.filter((c) => c.reviewStatus !== "rejected");
+    const rejected = changes.length - accepted.length;
+
+    const selectionEl = document.getElementById("changesSelectionSummary");
+    if (selectionEl) {
+        selectionEl.textContent = changes.length
+            ? `${accepted.length} accepted · ${rejected} rejected`
+            : "";
+    }
+
+    const applyBtn = document.getElementById("btnApplySelectedChanges");
+    const prBtn = document.getElementById("btnRaiseSelectedPR");
+    if (applyBtn) {
+        applyBtn.textContent = accepted.length
+            ? `Apply Selected (${accepted.length})`
+            : "Apply Selected";
+        applyBtn.disabled = accepted.length === 0;
+    }
+    if (prBtn) {
+        prBtn.textContent = accepted.length
+            ? `Raise PR (${accepted.length})`
+            : "Raise PR (Selected)";
+        prBtn.disabled = accepted.length === 0;
+    }
+}
+
+/** Sets accept or reject status on a single change by index. */
+function setChangeStatus(idx, status) {
+    if (!pendingFrameworkChanges?.changes?.[idx]) return;
+    pendingFrameworkChanges.changes[idx].reviewStatus = status;
+    renderChangesPreview(pendingFrameworkChanges);
+}
+
+/** Sets accept or reject status on all pending framework changes. */
+function setAllChangeStatus(status) {
+    if (!pendingFrameworkChanges?.changes?.length) return;
+    pendingFrameworkChanges.changes.forEach((change) => {
+        change.reviewStatus = status;
+    });
+    renderChangesPreview(pendingFrameworkChanges);
+}
+
+/** Renders the framework change preview list with diffs and action buttons. */
+function renderChangesPreview(plan) {
+    const summaryEl = document.getElementById("changesSummary");
+    const listEl = document.getElementById("changesFileList");
+    const s = plan.summary || {};
+
+    summaryEl.textContent = plan.totalFiles
+        ? `Story ${plan.storyKey}: ${s.create || 0} new file(s), ${s.update || 0} update(s)`
+        : "No file changes detected. Enable Code checkbox and sync framework first.";
+
+    listEl.innerHTML = "";
+    (plan.changes || []).forEach((change, idx) => {
+        if (!change.reviewStatus) {
+            change.reviewStatus = "accepted";
+        }
+
+        const status = change.reviewStatus;
+        const item = document.createElement("div");
+        item.className = `change-file-item status-${status}`;
+
+        const header = document.createElement("div");
+        header.className = "change-file-header";
+
+        const headerMain = document.createElement("div");
+        headerMain.className = "change-file-header-main";
+        headerMain.innerHTML = `
+            <span class="change-action-badge ${change.action}">${change.action}</span>
+            <span class="change-file-path">${escapeHtml(change.path)}</span>
+            <span class="change-file-stats">
+                <span class="stat-add">+${change.linesAdded || 0}</span>
+                <span> / </span>
+                <span class="stat-remove">-${change.linesRemoved || 0}</span>
+            </span>
+        `;
+        headerMain.onclick = () => {
+            if (status === "rejected") return;
+            item.querySelector(".change-file-diff")?.classList.toggle("open");
+        };
+
+        const actions = document.createElement("div");
+        actions.className = "change-file-actions";
+
+        const acceptBtn = document.createElement("button");
+        acceptBtn.type = "button";
+        acceptBtn.className = `change-btn accept${status === "accepted" ? " active" : ""}`;
+        acceptBtn.textContent = "Accept";
+        acceptBtn.onclick = (e) => {
+            e.stopPropagation();
+            setChangeStatus(idx, "accepted");
+        };
+
+        const rejectBtn = document.createElement("button");
+        rejectBtn.type = "button";
+        rejectBtn.className = `change-btn reject${status === "rejected" ? " active" : ""}`;
+        rejectBtn.textContent = "Reject";
+        rejectBtn.onclick = (e) => {
+            e.stopPropagation();
+            setChangeStatus(idx, "rejected");
+        };
+
+        const statusBadge = document.createElement("span");
+        statusBadge.className = `change-status-badge ${status}`;
+        statusBadge.textContent = status;
+
+        actions.appendChild(acceptBtn);
+        actions.appendChild(rejectBtn);
+        actions.appendChild(statusBadge);
+
+        header.appendChild(headerMain);
+        header.appendChild(actions);
+
+        const diffWrap = document.createElement("div");
+        diffWrap.className = "change-file-diff" + (idx === 0 && status !== "rejected" ? " open" : "");
+        diffWrap.innerHTML = renderDiffHtml(change.diff);
+
+        item.appendChild(header);
+        item.appendChild(diffWrap);
+        listEl.appendChild(item);
+    });
+
+    updateChangesSelectionUI();
+}
+
+/** Closes the framework changes review modal. */
+function closeChangesReviewModal() {
+    document.getElementById("changesReviewModal").style.display = "none";
+}
+
+/** Writes accepted framework file changes to the local framework folder. */
+async function applyFrameworkChanges() {
+    const accepted = getAcceptedChanges();
+    if (!accepted.length) {
+        showAlert("No accepted changes to apply. Accept at least one file change.");
+        return;
+    }
+
+    const projectName = document.getElementById("projectSelect")?.value;
+    if (!confirm(`Apply ${accepted.length} accepted file change(s) to the framework folder?`)) {
+        return;
+    }
+
+    startSpinner();
+    try {
+        const resp = await fetch("/framework/apply-changes", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                project_name: projectName,
+                storyKey: pendingFrameworkChanges.storyKey,
+                changes: accepted.map(c => ({
+                    path: c.path,
+                    action: c.action,
+                    newContent: c.newContent,
+                    diff: c.diff,
+                })),
+            }),
+        });
+        const data = await resp.json();
+        if (!resp.ok || data.error) {
+            showAlert(data.error || data.message || "Apply failed.");
+            return;
+        }
+        showAlert(data.message || "Changes applied to framework.");
+        await loadFrameworkStatus();
+        await loadFrameworkHistory();
+    } catch (err) {
+        showAlert("Failed to apply changes.");
+    } finally {
+        endSpinner();
+    }
+}
+
+/** Creates a GitHub pull request with accepted framework file changes. */
+async function raiseFrameworkPR() {
+    const accepted = getAcceptedChanges();
+    if (!accepted.length) {
+        showAlert("No accepted changes to commit. Accept at least one file change.");
+        return;
+    }
+
+    const projectName = document.getElementById("projectSelect")?.value;
+    if (!confirm(`Create a GitHub Pull Request with ${accepted.length} accepted file(s)?`)) {
+        return;
+    }
+
+    startSpinner();
+    try {
+        const resp = await fetch("/framework/create-pr", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                project_name: projectName,
+                storyKey: pendingFrameworkChanges.storyKey,
+                changes: accepted,
+            }),
+        });
+        const data = await resp.json();
+        if (!resp.ok || data.error) {
+            showAlert(data.error || "Failed to create PR.");
+            return;
+        }
+        showAlert(data.message || "Pull request created.");
+        if (data.prUrl) {
+            window.open(data.prUrl, "_blank");
+        }
+        await loadFrameworkHistory();
+    } catch (err) {
+        showAlert("Failed to create pull request.");
+    } finally {
+        endSpinner();
+    }
+}
+
+/** Loads recent framework sync and change history into the history panel. */
+async function loadFrameworkHistory() {
+    const projectName = document.getElementById("projectSelect")?.value;
+    const listEl = document.getElementById("frameworkHistoryList");
+    if (!listEl || !projectName) return;
+
+    try {
+        const resp = await fetch(`/framework/history?project_name=${encodeURIComponent(projectName)}`);
+        const data = await resp.json();
+        const items = data.timeline || [];
+
+        if (!items.length) {
+            listEl.innerHTML = "<div class='history-item'>No history yet. Sync framework and apply changes to build history.</div>";
+            return;
+        }
+
+        listEl.innerHTML = items.slice(0, 10).map(item => {
+            const ts = item.timestamp ? new Date(item.timestamp).toLocaleString() : "";
+            if (item.type === "sync") {
+                return `<div class="history-item">[Sync] ${ts} — ${item.fileCount || 0} files indexed</div>`;
+            }
+            const prLink = item.prUrl ? `<a href="${item.prUrl}" target="_blank">PR</a>` : "";
+            return `<div class="history-item">[${item.action || "change"}] ${ts} — ${item.storyKey || ""} ${item.fileCount || 0} file(s) ${prLink}</div>`;
+        }).join("");
+    } catch (err) {
+        listEl.innerHTML = "";
+    }
+}
+
+// --- Init ---
+
+/** Binds DOMContentLoaded handlers for LLM fields, search, framework status, and paste. */
+document.addEventListener('DOMContentLoaded', () => {
+  toggleLLMFields();
+  document.getElementById("llmSelect")?.addEventListener("change", toggleLLMFields);
+  document.getElementById("txtStoryID")?.addEventListener("input", searchStory);
+  loadFrameworkStatus();
+  previewDiscoveredPaths();
+  loadContextPromptFromStorage();
+  document.getElementById("txtcontext")?.addEventListener("input", updateContextCharCounts);
+  document.getElementById("txtPrompt")?.addEventListener("input", updateContextCharCounts);
+
+  const impactJql = document.getElementById("impact-jql-query");
+  if (impactJql) {
+    impactJql.addEventListener("input", () => { impactJql.dataset.userEdited = "1"; });
+  }
+
+  const editableDiv = document.getElementById('editableDiv');
+  if (editableDiv) {
+    editableDiv.addEventListener('paste', function (e) {
+      e.preventDefault();
+      const clipboardData = e.clipboardData || window.clipboardData;
+      const htmlData = clipboardData.getData('text/html');
+      const textData = clipboardData.getData('text/plain');
+      if (htmlData) {
+        document.execCommand('insertHTML', false, htmlData);
+      } else {
+        document.execCommand('insertText', false, textData);
+      }
+    });
+  }
 });
-
-
-
-
-
-
-
-

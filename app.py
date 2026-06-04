@@ -1,8 +1,16 @@
+"""
+GenAI TestXcelerator Flask application.
+
+Provides REST endpoints for Jira story retrieval, LLM-based test generation,
+framework indexing and change management, settings persistence, and defect analysis.
+"""
+
 import base64
 import os
 from flask import Flask, redirect,render_template,request,jsonify,json, url_for
 import requests
 from requests.auth import HTTPBasicAuth
+import urllib3
 import google.generativeai as genai
 import re
 import secrets
@@ -10,7 +18,44 @@ import hashlib
 from langchain_core.messages import SystemMessage, HumanMessage
 from LLMConnection.LangchainConnection import LLMConnection
 from SystemInfo.systemInfo import MachineInfo
-from openai import AzureOpenAI
+from FrameworkProfile.profile_loader import (
+    load_framework_profile,
+    save_framework_profile,
+    framework_to_settings_response,
+)
+from FrameworkProfile.indexer import FrameworkIndexer
+from FrameworkProfile.context_builder import FrameworkContextBuilder
+from FrameworkProfile.templates import list_templates, get_template
+from FrameworkProfile.change_planner import ChangePlanner
+from FrameworkProfile.change_parser import parse_generated_content
+from FrameworkProfile.change_applier import ChangeApplier
+from FrameworkProfile.github_pr import create_pr_for_changes
+from FrameworkProfile.path_discovery import discover_framework_paths, enrich_profile_from_repo
+from FrameworkProfile.history_store import HistoryStore
+from FrameworkProfile.impact_analyzer import (
+    normalize_jira_issue,
+    match_test_cases_for_stories,
+    select_stories_for_analysis,
+    rank_all_stories,
+    build_impact_llm_context,
+    build_impact_system_prompt,
+    format_impact_report,
+    parse_impact_json,
+    load_framework_index_for_project,
+    MAX_IMPACT_JIRA_ISSUES,
+    MAX_IMPACT_TEST_MATCH,
+    MAX_IMPACT_STORIES_DETAILED,
+)
+from FrameworkProfile.user_templates import (
+    split_user_data,
+    merge_user_data,
+    get_custom_templates,
+    build_custom_template,
+    slugify_label,
+    ensure_unique_key,
+    save_custom_template,
+)
+
 app = Flask(__name__)
 app.config['SECRET_KEY']=secrets.token_hex(16)
 jsonFile=""
@@ -21,8 +66,15 @@ contentAppend=[]
 userName=""
 info=MachineInfo()
 
+# Corporate SSL inspection breaks certificate verification for Jira Cloud.
+# Set JIRA_VERIFY_SSL=true in the environment to enforce verification.
+JIRA_VERIFY_SSL = os.environ.get("JIRA_VERIFY_SSL", "").lower() in ("1", "true", "yes")
+if not JIRA_VERIFY_SSL:
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
 @app.route('/loadsettings', methods=['GET'])
 def load_settings():
+    """Load merged project and framework settings for the settings API."""
     global userName
     project_name = request.args.get('project_name')
     if not project_name:
@@ -32,158 +84,301 @@ def load_settings():
 
     try:
         with open(user_file, 'r') as file:
-            all_projects = json.load(file)
+            raw_data = json.load(file)
+        all_projects, _ = split_user_data(raw_data)
         project_settings = all_projects.get(project_name, {})
-        return jsonify(project_settings)
+        response = {**project_settings, **framework_to_settings_response(load_framework_profile(project_settings))}
+        return jsonify(response)
 
     except FileNotFoundError:
         return jsonify({"message": "User settings file not found"}), 404
     except Exception as e:
         return jsonify({"message": str(e)}), 500
 
-def validate_CheckBox(scenario, code, userStory, context, saved_instructions, llm):
-    if(llm=="Azure"):
-        if scenario and code:
-            system_content = f"""
-            <context>
-                {context}
-            </context>
-            <role>
-                You are a test automation expert.
-            </role>
-            
-            """
-            human_content = f"""<description>
-                You are a software assistant skilled Based on the user story provided, generate:
-                    Do not give any other explanations.
-                    Note: Each section should be separated by a ************Section Break*****************
-            </description>
-                {saved_instructions}
-            """ + "".join(map(str, userStory))
+def get_user_file_path():
+    """Return the UserDetails JSON path for the current OS user."""
+    userName = info.current_user()
+    return f"UserDetails/{userName.replace('.', '')}.json"
 
+
+def load_project_settings(project_name: str) -> dict:
+    """Load raw project settings dict from the user config file."""
+    user_file = get_user_file_path()
+    with open(user_file, 'r') as f:
+        all_projects = json.load(f)
+    settings = all_projects.get(project_name)
+    if not settings:
+        raise ValueError(f"No settings for project {project_name}")
+    return settings
+
+
+def ensure_framework_indexed(project_name: str) -> dict:
+    """Auto-discover paths and run a fast index sync when needed."""
+    settings = load_project_settings(project_name)
+    profile = load_framework_profile(settings)
+    if not profile.get("enabled") or not profile.get("repoPath", "").strip():
+        return profile
+
+    indexer = FrameworkIndexer(project_name, profile)
+    try:
+        indexer.ensure_index(max_age_seconds=3600)
+    except Exception:
+        pass
+    return profile
+
+
+def build_framework_context(project_name: str, user_story_text: str) -> str:
+    """Build LLM context string from indexed framework artifacts (uses existing index)."""
+    try:
+        settings = load_project_settings(project_name)
+        profile = load_framework_profile(settings)
+        if not profile.get("enabled"):
+            return ""
+        builder = FrameworkContextBuilder(project_name, profile)
+        return builder.build_context(user_story_text)
+    except Exception:
+        return ""
+
+
+def _normalize_bool(value) -> bool:
+    """Coerce request checkbox values to boolean."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes", "on")
+    return bool(value)
+
+
+def _automation_stack_hint(framework_profile: dict | None) -> str:
+    """Human-readable automation stack label for prompts."""
+    profile = framework_profile or {}
+    fw_type = profile.get("frameworkType", "cucumber-java-selenium")
+    language = profile.get("language", "java")
+    base_pkg = profile.get("basePackage", "")
+    hints = {
+        "cucumber-java-selenium": "Java + Cucumber + Selenium WebDriver",
+        "cucumber-java-playwright": "Java + Cucumber + Playwright",
+        "playwright-typescript": "TypeScript + Playwright",
+        "cypress": "JavaScript + Cypress",
+        "robot-framework": "Robot Framework",
+    }
+    stack = hints.get(fw_type, f"{language} test automation")
+    if base_pkg:
+        return f"{stack} (base package: {base_pkg})"
+    return stack
+
+
+def _build_human_instructions(scenario: bool, code: bool, saved_instructions: str, framework_profile: dict | None) -> str:
+    """Build LLM human-message instructions from output options."""
+    parts = []
+
+    if code:
+        stack = _automation_stack_hint(framework_profile)
+        parts.append(f"""
+Generate complete test automation artifacts for the user story using {stack}.
+
+You MUST output these three sections with EXACT headers:
+
+1. **Feature File**:
+   - Write Gherkin Feature/Scenario/Scenario Outline with Examples tables
+   - Cover acceptance criteria from the user story
+
+2. **Step Definition Code**:
+   - Write FULL executable step definition code (not pseudocode or placeholders)
+   - Include all imports, class declaration, and @Given/@When/@Then/@And methods for EVERY Gherkin step
+   - Match the framework stack: {stack}
+
+3. **Page Object Code**:
+   - Write FULL executable page object / page class code used by the step definitions
+   - Include locators, action methods, and wait/sync logic where needed
+   - Reuse or extend existing classes from framework_context when similar pages exist
+
+RULES:
+- Separate each section with: ************Section Break*****************
+- Do NOT skip the Step Definition Code or Page Object Code sections
+- Do NOT respond with only manual test cases when Code output is requested
+- Do NOT add commentary outside the three sections
+- NEVER refuse with "insufficient context" — always generate best-effort tests from the user story and framework context provided
+""")
+        if scenario and not saved_instructions.strip():
+            pass  # feature file section already covers scenarios
+    elif scenario:
+        parts.append("""
+Generate BDD Gherkin feature file content for the user story.
+Include Feature, Background (if needed), Scenarios or Scenario Outlines with Examples tables.
+Cover positive, negative, and boundary cases from the acceptance criteria.
+Do NOT generate Java step definitions or page object code unless Code output is also requested.
+""")
+
+    if saved_instructions and saved_instructions.strip():
+        if code:
+            parts.append(
+                "\nAdditional instructions from user (must NOT remove Step Definition Code "
+                "or Page Object Code sections):\n"
+                + saved_instructions.strip()
+            )
         else:
-            system_content = f"""
-            <context>
-                {context}
-            </context>
-            <role>
-                You are QA tester Expert, Do not generate code
-            </role>
-            {saved_instructions}
-                 <description>
-                Very important Instruction : Do not generate code.
-                You are a software assistant skilled in writing test cases. Based on the user story provided, generate TestCase:
-                Do not give any other explanations.
-            </description>
-            """ 
+            parts.append(f"\nAdditional instructions:\n{saved_instructions.strip()}")
 
-            human_content = f"""
-            
-            """ .join(map(str, userStory))
-    elif(llm=="OpenAI"):
-        if scenario and code:
-            system_content = f"""
-            <context>
-                {context}
-            </context>
-            <role>
-                You are a test automation expert.
-            </role>
-            
+    return "\n".join(parts)
+
+
+def validate_CheckBox(scenario, code, userStory, context, saved_instructions, framework_context="", framework_profile=None):
+    """Build system and human prompts based on scenario/code toggles."""
+    scenario = _normalize_bool(scenario)
+    code = _normalize_bool(code)
+
+    framework_block = ""
+    if framework_context:
+        framework_block = f"""
+            <framework_context>
+                {framework_context}
+            </framework_context>
             """
-            human_content = f"""<description>
-                You are a software assistant skilled Based on the user story provided, generate:
-                    Do not give any other explanations.
-                    Note: Each section should be separated by a ************Section Break*****************
-            </description>
-                {saved_instructions}
-            """ + "".join(map(str, userStory))
 
-        else:
-            system_content = f"""
-            <context>
-                {context}
-            </context>
-            <role>
-                You are QA tester Expert, Do not generate code
-            </role>
-            {saved_instructions}
-                 <description>
-                Very important Instruction : Do not generate code.
-                You are a software assistant skilled in writing test cases. Based on the user story provided, generate TestCase:
-                Do not give any other explanations.
-            </description>
-            """ 
-
-            human_content = f"""
-            
-            """ .join(map(str, userStory))
+    if code:
+        role = "You are a senior test automation engineer who writes production-ready framework code."
     else:
+        role = "You are a QA test engineer. Do not generate automation code."
 
-        if scenario and code:
-            system_content = f"""
+    instructions = _build_human_instructions(scenario, code, saved_instructions, framework_profile)
+    story_body = "".join(map(str, userStory)) if isinstance(userStory, (list, tuple)) else str(userStory)
+
+    system_content = f"""
+            {framework_block}
             <context>
                 {context}
             </context>
             <role>
-                You are a test automation expert.
+                {role}
             </role>
-            
+            <generation_instructions>
+                {instructions}
+            </generation_instructions>
             """
-            human_content = f"""<description>
-                You are a software assistant skilled in Behavior-Driven Development (BDD). Based on the user story provided, generate:
-                    1. Generate Feature = "**Feature File**: Write Gherkin scenarios under the Feature: section."
-                    2. StepDef = " **Step Definition Code**: Write Java StepDef: code for the given scenarios."
-                    3. Page Object = " **Page Object Code**: Write Java PageObject: code with methods related to the scenarios and stepDef with logics and skeleton code for all pages"
-                    Do not give any other explanations.
-                    Note: Each section should be separated by a ************Section Break***************** and Each header like **Feature File**:, **Step Definition Code**:, **Page Object Code**: 
-            </description>
-                {saved_instructions}
-            """ + "".join(map(str, userStory))
 
-        else:
-            system_content = f"""
-            <context>
-                {context}
-            </context>
-            <role>
-                You are QA tester Expert, Do not generate code
-            </role>
-           
-            """ 
+    human_content = f"""<user_story>
+{story_body}
+</user_story>
+"""
 
-            human_content = f""" <description>
-                Very important Instruction : Do not generate code.
-                You are a software assistant skilled in writing test cases. Based on the user story provided, generate TestCase:
-                Do not give any other explanations.
-            </description>
-             {saved_instructions}
-            """ .join(map(str, userStory))
+    return system_content, human_content
 
-    return system_content,human_content
 
+def _clean_llm_output(text: str) -> str:
+    """Strip markdown code fences and refusal paragraphs from LLM responses."""
+    cleaned = str(text).strip()
+    for fence in ("```java", "```gherkin", "```javascript", "```typescript", "```"):
+        cleaned = cleaned.replace(fence, "")
+
+    refusal_phrases = (
+        "insufficient context",
+        "please provide more context",
+        "no directly actionable automation",
+        "without additional context",
+    )
+    paragraphs = cleaned.split("\n\n")
+    kept = [
+        p for p in paragraphs
+        if not any(phrase in p.lower() for phrase in refusal_phrases)
+        or "Feature:" in p
+        or "Step Definition" in p
+        or "Page Object" in p
+        or "@Given" in p
+        or "@When" in p
+    ]
+    if kept:
+        cleaned = "\n\n".join(kept)
+    elif not cleaned.strip():
+        cleaned = str(text).strip()
+
+    result = cleaned.strip()
+    if not result and text and str(text).strip():
+        return str(text).strip()
+    return result
+
+
+JIRA_KEY_PATTERN = re.compile(r"([A-Z][A-Z0-9]+-\d+)")
+
+
+def _extract_jira_key(story_label: str) -> str:
+    """Extract Jira issue key from a 'KEY: summary' label."""
+    match = JIRA_KEY_PATTERN.search(story_label or "")
+    if match:
+        return match.group(1)
+    return (story_label or "").split(":")[0].strip()
+
+
+def _jira_description_to_text(description) -> str:
+    """Convert Jira description (string or ADF dict) to plain text."""
+    if description is None:
+        return ""
+    if isinstance(description, str):
+        return description.strip()
+    if isinstance(description, dict):
+        return extract_description(description).strip()
+    return str(description).strip()
+
+
+def _invoke_llm(
+    llm, model_provider, settings, system_content, human_content,
+    single_call=False, task_type="generate",
+) -> str:
+    """Call the configured LLM provider and return raw response text."""
+    if model_provider == "Gemini":
+        llm_key = settings.get("geminiApiKey", "").strip()
+        gemini_model = settings.get("geminiModel", "gemini-2.0-flash")
+        if not llm_key:
+            raise ValueError("Gemini API key missing in project settings.")
+        return llm.geminiAI(
+            llm_key, gemini_model, system_content, human_content, single_call=single_call,
+        )
+
+    if model_provider == "OpenAI":
+        openai_endpoint = settings.get("openAIEndpoint", "").strip()
+        openai_api_key = settings.get("openAIApiKey", "").strip()
+        openai_model = settings.get("openAIModel", "gpt-35-turbo")
+        if not openai_endpoint or not openai_api_key:
+            raise ValueError("OpenAI details missing in project settings.")
+        return llm.openAI_chat(
+            openai_endpoint, openai_api_key, openai_model, system_content, human_content,
+            single_call=single_call, task_type=task_type,
+        )
+
+    if model_provider == "Azure":
+        azure_endpoint = settings.get("azureEndpoint", "").strip()
+        azure_api_key = settings.get("azureApiKey", "").strip()
+        azure_model = settings.get("azureModel", "gpt-35-turbo")
+        azure_version = settings.get("azureVersion", "2023-05-15")
+        if not azure_endpoint or not azure_api_key:
+            raise ValueError("Azure OpenAI details missing in project settings.")
+        return llm.azureOpenAI(
+            azure_endpoint, azure_api_key, azure_version, azure_model,
+            system_content, human_content,
+            single_call=single_call, task_type=task_type,
+        )
+
+    raise ValueError("Invalid model provider specified.")
 
 
 def hide_password(password):
-    # if not value or len(value) < 3:
-    #     return value or ""
-    # return value[0] + "*"*(len(value)-2) + value[-1]
-    # return '*' * len(hashlib.sha256(password.encode()).hexdigest())
+    """Return API key for template display (masking disabled)."""
     return password
 
 
       
 @app.route('/')
 def index():
+    """Render the main application page with project list and settings."""
     global userName
     userName = info.current_user()
     user_file = f"UserDetails/{userName.replace('.', '')}.json"
-    # New: read 'project' param, fallback to first project if missing/invalid
     selected_project = request.args.get('project')
 
     try:
         with open(user_file, 'r') as f:
-            all_projects = json.load(f)
+            raw_data = json.load(f)
+        all_projects, _ = split_user_data(raw_data)
         projects = list(all_projects.keys())
     except FileNotFoundError:
         all_projects = {}
@@ -193,6 +388,7 @@ def index():
         selected_project = projects[0] if projects else None
 
     project_data = all_projects.get(selected_project, {}) if selected_project else {}
+    framework_templates = list_templates(user_file)
 
     api_key = hide_password(project_data.get("apikey", ""))
     llm_key = hide_password(project_data.get("llmkey", ""))
@@ -202,27 +398,117 @@ def index():
         projects=projects,
         selected_project=selected_project,
         project_data=project_data,
+        framework_templates=framework_templates,
         api_key=api_key,
         llm_key=llm_key,
         server_user=userName
     )
 
-#Settings
+
+# --- Settings ---
 @app.route('/settings/')
 def click_Settings():
+    """Render the legacy standalone settings page."""
     return render_template('Settings.html')
+
+def load_jira_settings(project_name: str) -> dict:
+    """Extract and validate Jira connection settings for a project."""
+    settings = load_project_settings(project_name)
+    jira_url = settings.get("jiraurl", "").strip().rstrip("/")
+    api_key = settings.get("apikey", "").strip()
+    email = settings.get("jiraemail", "").strip()
+    jql_query = settings.get("jiraquery", "").strip()
+    if not jira_url or not api_key or not email:
+        raise ValueError("Jira URL, email, or API key is missing in project settings.")
+    return {
+        "jira_url": jira_url,
+        "api_key": api_key,
+        "email": email,
+        "jql_query": jql_query,
+    }
+
+
+def search_jira_issues(
+    jira_url: str, email: str, api_key: str, jql_query: str,
+    max_results: int = 50, fields: list | None = None,
+) -> list:
+    """Search Jira issues using enhanced JQL API (POST) with legacy fallback."""
+    if fields is None:
+        fields = ["summary", "status", "issuetype"]
+    auth = HTTPBasicAuth(email, api_key)
+    headers = {"Accept": "application/json", "Content-Type": "application/json"}
+    all_issues = []
+    next_page_token = None
+    url = f"{jira_url.rstrip('/')}/rest/api/3/search/jql"
+
+    while True:
+        payload = {
+            "jql": jql_query,
+            "maxResults": max_results,
+            "fields": fields,
+        }
+        if next_page_token:
+            payload["nextPageToken"] = next_page_token
+
+        response = requests.post(
+            url, json=payload, headers=headers, auth=auth, timeout=60, verify=JIRA_VERIFY_SSL
+        )
+        if response.status_code == 200:
+            data = response.json()
+            all_issues.extend(data.get("issues", []))
+            if data.get("isLast", True) or not data.get("nextPageToken"):
+                break
+            next_page_token = data["nextPageToken"]
+            if len(all_issues) >= 500:
+                break
+            continue
+
+        # Fallback for older Jira Cloud / Jira Server instances
+        legacy_url = f"{jira_url.rstrip('/')}/rest/api/3/search"
+        start_at = 0
+        all_issues = []
+        while True:
+            legacy_resp = requests.get(
+                legacy_url,
+                headers={"Accept": "application/json"},
+                auth=auth,
+                params={
+                    "jql": jql_query,
+                    "startAt": start_at,
+                    "maxResults": max_results,
+                    "fields": ",".join(fields),
+                },
+                timeout=60,
+                verify=JIRA_VERIFY_SSL,
+            )
+            if legacy_resp.status_code != 200:
+                detail = response.text if response.status_code != 200 else legacy_resp.text
+                raise ValueError(
+                    f"Jira search failed ({response.status_code}): {detail[:300]}"
+                )
+            legacy_data = legacy_resp.json()
+            batch = legacy_data.get("issues", [])
+            all_issues.extend(batch)
+            if start_at + len(batch) >= legacy_data.get("total", 0) or not batch:
+                break
+            start_at += len(batch)
+        break
+
+    return all_issues
+
 
 @app.route('/single_UserStory', methods=['POST'])
 def fetch_stories():
+    """Fetch a single Jira issue by ID for the current project."""
     jira_id = request.json.get('jira_id')
-    project_name = request.json.get('project_name')  # Get from request
+    project_name = request.json.get('project_name')
 
     if not jira_id:
         return jsonify({"error": "Input Error", "message": "Please enter a valid JIRA ID."}), 400
     if not project_name:
         return jsonify({"error": "Input Error", "message": "No project specified."}), 400
 
-    userName = info.current_user()  # Or get from session
+    userName = info.current_user()
     user_file = f"UserDetails/{userName.replace('.', '')}.json"
 
     try:
@@ -239,7 +525,9 @@ def fetch_stories():
         url = f"{jira_url}/rest/api/2/issue/{jira_id.strip()}"
         headers = {"Accept": "application/json"}
 
-        response = requests.get(url, headers=headers, auth=HTTPBasicAuth(email, api_key))
+        response = requests.get(
+            url, headers=headers, auth=HTTPBasicAuth(email, api_key), verify=JIRA_VERIFY_SSL
+        )
         if response.status_code == 200:
             issue = response.json()
             summary = issue["fields"].get("summary", "No summary provided")
@@ -254,8 +542,64 @@ def fetch_stories():
         return jsonify({"error": "Error", "message": f"Failed to fetch JIRA story: {str(e)}"}), 500
 
 
+def _generate_story_from_text(
+    project_name, model_provider, settings, profile, story_text,
+    scenario, code, context, prompt, llm=None,
+) -> str:
+    """Run LLM generation for story text already loaded in the UI."""
+    framework_context = build_framework_context(project_name, story_text)
+    sys_content, human_content = validate_CheckBox(
+        scenario, code, story_text, context, prompt,
+        framework_context, framework_profile=profile,
+    )
+    if llm is None:
+        llm = LLMConnection()
+    raw = _invoke_llm(llm, model_provider, settings, sys_content, human_content)
+    return _clean_llm_output(raw)
+
+
+def _generate_story_from_label(
+    project_name, model_provider, settings, profile, story_label,
+    scenario, code, context, prompt, llm=None,
+) -> tuple[str, str, str]:
+    """Fetch a Jira issue by label and generate test content.
+
+    Returns:
+        (formatted_block, story_key, summary)
+    """
+    story_key = _extract_jira_key(story_label)
+    if not story_key:
+        raise ValueError("Please enter a valid JIRA ID.")
+
+    jira_url = settings.get("jiraurl", "").strip().rstrip("/")
+    api_key = settings.get("apikey", "").strip()
+    email = settings.get("jiraemail", "").strip()
+
+    url = f"{jira_url}/rest/api/2/issue/{story_key}"
+    response = requests.get(
+        url, auth=HTTPBasicAuth(email, api_key), verify=JIRA_VERIFY_SSL, timeout=60
+    )
+    if response.status_code != 200:
+        raise RuntimeError(
+            f"Failed to retrieve issue {story_key}: {response.status_code} - {response.text}"
+        )
+
+    issue = response.json()
+    summary = issue["fields"].get("summary", "")
+    description = _jira_description_to_text(issue["fields"].get("description"))
+    story_text = f"ID: {story_key}\nTitle: {summary}\n\nDescription:\n{description}"
+
+    cleaned = _generate_story_from_text(
+        project_name, model_provider, settings, profile, story_text,
+        scenario, code, context, prompt, llm=llm,
+    )
+    block = f"\n=== {story_key}: {summary} ===\n{cleaned}\n------------------End---------------------\n"
+    return block, story_key, summary
+
+
 @app.route('/single_scenarios', methods=['POST'])
 def generate_scenarios():
+    """Generate test scenarios or code for one user story via LLM."""
     global genAIResponse
     data = request.json
     content = data.get('content')
@@ -263,8 +607,8 @@ def generate_scenarios():
     code = data.get('code')
     context = data.get('context')
     prompt = data.get('prompt')
-    project_name = data.get('project_name')  # From frontend
-    model_provider = data.get('model_provider')  # 'Gemini' or 'Azure'
+    project_name = data.get('project_name')
+    model_provider = data.get('model_provider')
 
     if not context:
         return jsonify({"error": "Error", "message": "Please enter a valid context."}), 400
@@ -272,61 +616,96 @@ def generate_scenarios():
     if not content:
         return jsonify({"error": "Error", "message": "Please fetch a story first."}), 400
 
-    systemContent,humanContent = validate_CheckBox(scenario, code, content, context, prompt,model_provider)
+    story_text = content if isinstance(content, str) else "".join(map(str, content))
 
-    userName = info.current_user()
-    user_file = f"UserDetails/{userName.replace('.', '')}.json"
+    try:
+        settings = load_project_settings(project_name)
+        profile = load_framework_profile(settings)
+    except Exception:
+        settings = load_project_settings(project_name)
+        profile = {}
 
     llm = LLMConnection()
 
     try:
-        with open(user_file, 'r') as f:
-            all_projects = json.load(f)
-        project_settings = all_projects.get(project_name)
-        if not project_settings:
-            return jsonify({"error": "Error", "message": "Project settings not found."}), 404
-
-        if model_provider == 'Gemini':
-            llm_key = project_settings.get("geminiApiKey", "").strip()
-            gemini_model = project_settings.get("geminiModel", "gemini-2.0-flash")
-            if not llm_key:
-                return jsonify({"error": "Error", "message": "Gemini API key missing in project settings."}), 400
-            genAIResponse = llm.geminiAI(llm_key, gemini_model, systemContent,humanContent)
-
-        elif(model_provider=='OpenAI'):
-            openai_endpoint = project_settings.get("openAIEndpoint", "").strip()
-            openai_api_key = project_settings.get("openAIApiKey", "").strip()
-            openai_model = project_settings.get("openAIModel", "gpt-35-turbo")
-            if not openai_endpoint or not openai_api_key:
-                return jsonify({"error": "Error", "message": "Azure OpenAI details missing in project settings."}), 400
-            genAIResponse = llm.openAI_chat(openai_endpoint, openai_api_key, openai_model, systemContent,humanContent)
-
-            
-        elif model_provider == 'Azure':
-            azure_endpoint = project_settings.get("azureEndpoint", "").strip()
-            azure_api_key = project_settings.get("azureApiKey", "").strip()
-            azure_model = project_settings.get("azureModel", "gpt-35-turbo")
-            azure_version = project_settings.get("azureVersion", "2023-05-15")
-            if not azure_endpoint or not azure_api_key:
-                return jsonify({"error": "Error", "message": "Azure OpenAI details missing in project settings."}), 400
-            genAIResponse = llm.azureOpenAI(azure_endpoint, azure_api_key, azure_version, azure_model, systemContent,humanContent)
-
-        else:
-            return jsonify({"error": "Error", "message": "Invalid model provider specified."}), 400
-
-        # Clean the returned response text
-        html_output = str(genAIResponse)
-        scenarios = html_output.strip().replace("```java", "").replace("``````gherkin", "").replace("gherkin", "")
-        scenarios = re.sub(r'Remember.*?$', '', scenarios, flags=re.DOTALL)
-        genAIResponse=scenarios
-        print(genAIResponse)
-        return jsonify({"message": scenarios})
+        global genAIResponse
+        genAIResponse = _generate_story_from_text(
+            project_name, model_provider, settings, profile, story_text,
+            scenario, code, context, prompt, llm=llm,
+        )
+        if not genAIResponse.strip():
+            return jsonify({
+                "error": "Error",
+                "message": "LLM returned empty output. Try again or shorten the user story.",
+            }), 502
+        return jsonify({"message": genAIResponse})
+    except ValueError as e:
+        return jsonify({"error": "Error", "message": str(e)}), 400
     except Exception as e:
-        return jsonify({"error": "Error", "message": f"Failed to generate scenarios: {e}"})
+        return jsonify({"error": "Error", "message": f"Failed to generate scenarios: {e}"}), 500
+
+
+@app.route('/generate_one_story', methods=['POST'])
+def generate_one_story():
+    """Generate test content for one Jira story (supports n/n progress in the UI)."""
+    data = request.json or {}
+    story_label = (data.get('story_label') or '').strip()
+    scenario = data.get('scenario')
+    code = data.get('code')
+    context = data.get('context')
+    prompt = data.get('prompt')
+    project_name = data.get('project_name')
+    model_provider = data.get('model_provider')
+    reset = _normalize_bool(data.get('reset', False))
+
+    if not story_label:
+        return jsonify({"error": "Error", "message": "No story specified."}), 400
+    if not context:
+        return jsonify({"error": "Error", "message": "Please enter a valid context."}), 400
+
+    try:
+        settings = load_project_settings(project_name)
+    except (ValueError, FileNotFoundError) as e:
+        return jsonify({"error": "Error", "message": str(e)}), 404
+
+    try:
+        profile = load_framework_profile(settings)
+    except Exception:
+        profile = {}
+
+    llm = LLMConnection()
+    try:
+        block, story_key, summary = _generate_story_from_label(
+            project_name, model_provider, settings, profile, story_label,
+            scenario, code, context, prompt, llm=llm,
+        )
+        if not block.strip():
+            return jsonify({
+                "error": "Error",
+                "message": f"LLM returned empty output for {story_key}.",
+            }), 502
+
+        global genAIResponse, allGeneratedScenarios
+        if reset:
+            genAIResponse = block
+            allGeneratedScenarios = [block]
+        else:
+            genAIResponse = (genAIResponse + "\n" + block) if genAIResponse else block
+            allGeneratedScenarios.append(block)
+
+        return jsonify({
+            "message": block,
+            "story_key": story_key,
+            "summary": summary,
+        })
+    except ValueError as e:
+        return jsonify({"error": "Error", "message": str(e)}), 400
+    except Exception as e:
+        return jsonify({"error": "Error", "message": str(e)}), 500
 
 
 def getKeySummary(issue: dict):
-    # New API can return only IDs if fields were not requested correctly.
+    """Extract issue key and summary from a Jira issue payload."""
     key = issue.get("key") or issue.get("id")  # fallback to id if key missing
     summary = (issue.get("fields") or {}).get("summary", "")
     return (str(key), summary)
@@ -334,214 +713,453 @@ def getKeySummary(issue: dict):
 
 @app.route('/multi_UserStory', methods=['POST'])
 def fetch_all_user_stories():
+    """Fetch all user stories matching the project JQL query."""
     try:
         global all_user_stories
 
         project_name = request.json.get('project_name')
-        userName = info.current_user()
-        user_file = f"UserDetails/{userName.replace('.', '')}.json"
+        if not project_name:
+            return jsonify({"error": "Error", "message": "No project specified."}), 400
 
-        with open(user_file, 'r') as f:
-            all_projects = json.load(f)
-            settings = all_projects.get(project_name)
-            if not settings:
-                return jsonify({"error": "Error", "message": f"No settings for project {project_name}"}), 404
+        jira = load_jira_settings(project_name)
+        if not jira["jql_query"]:
+            return jsonify({"error": "Error", "message": "JQL query is empty in settings."}), 400
 
-        jira_url = settings.get("jiraurl", "").strip().rstrip("/")
-        api_key = settings.get("apikey", "").strip()
-        email = settings.get("jiraemail", "").strip()
-        jql_query = settings.get("jiraquery", "").strip()
+        issues = search_jira_issues(
+            jira["jira_url"], jira["email"], jira["api_key"], jira["jql_query"]
+        )
 
-        # Safety: the enhanced endpoint rejects an empty JQL (unbounded) with 400
-        if not jql_query:
-            return jsonify({"error": "Error", "message": "JQL query is empty in settings"}), 400
+        all_user_stories = []
+        for issue in issues:
+            key = issue.get("key") or issue.get("id", "")
+            fields = issue.get("fields") or {}
+            summary = fields.get("summary") or "No summary"
+            all_user_stories.append((str(key), summary))
 
-        url = f"{jira_url}/rest/api/3/search/jql"
-        headers = {"Accept": "application/json"}
+        if not all_user_stories:
+            return jsonify({
+                "user_stories": [],
+                "message": (
+                    "No user stories found for your JQL query. "
+                    "Open Settings and verify the Jira Query, or confirm your API token "
+                    "has Browse Projects permission for the target project."
+                ),
+            })
 
-        # Ask only for what we need; 'key' and 'id' come regardless
-        base_params = {
-            "jql": jql_query,
-            "fields": "summary",      # add more fields if needed
-            "maxResults": 50         # server may cap; we'll page with nextPageToken
-        }
+        return jsonify({"user_stories": all_user_stories, "count": len(all_user_stories)})
 
-        all_issues = []
-        next_page_token = None
-
-        while True:
-            params = dict(base_params)
-            if next_page_token:
-                params["nextPageToken"] = next_page_token
-
-            response = requests.get(
-                url,
-                headers=headers,
-                auth=HTTPBasicAuth(email, api_key),
-                params=params,
-                timeout=60
-            )
-
-            if response.status_code != 200:
-                raise Exception(f"Failed to retrieve issues: {response.status_code} - {response.text}")
-
-            data = response.json()
-            issues = data.get("issues", [])
-            all_issues.extend(issues)
-
-            # Enhanced pagination
-            next_page_token = data.get("nextPageToken")
-            is_last = data.get("isLast")
-
-            if next_page_token:
-                continue
-            if is_last is True or not issues:
-                break
-
-        # Build the list you actually need
-        all_user_stories = [(issue["key"], issue["fields"]["summary"]) for issue in all_issues]
-
-        return jsonify({"user_stories": all_user_stories})
-
+    except ValueError as e:
+        return jsonify({"error": "Error", "message": str(e)}), 400
+    except FileNotFoundError:
+        return jsonify({"error": "Error", "message": "User settings file not found."}), 404
     except Exception as e:
-        # Preserve original shape of your error handling
-        raise Exception("Error", f"Failed to fetch JIRA stories: {e}")
+        return jsonify({"error": "Error", "message": f"Failed to fetch JIRA stories: {e}"}), 500
 
 @app.route('/generateMulti_scenarios', methods=['POST'])
 def generate_CheckedScenarios():
-    all_user_stories = fetch_all_user_stories()
-    if not all_user_stories:
-         return jsonify({"error": "Error", "message": "Please generate fetch all user stories"})
+    """Generate scenarios for multiple selected Jira stories (one LLM call per story)."""
     data = request.json
     scenario = data.get('scenario')
     code = data.get('code')
     context = data.get('context')
     prompt = data.get('prompt')
-    selectedStories = data.get('selectedStories', [])
-    project_name = request.json.get('project_name')  # Get from request
-    model_provider = data.get('model_provider')  # 'Gemini' or 'Azure'
-    userName = info.current_user()  # Or get from session
-    user_file = f"UserDetails/{userName.replace('.', '')}.json"
-    llm = LLMConnection()    
-    with open(user_file, 'r') as f:
-        all_projects = json.load(f)
-        settings = all_projects.get(project_name)
-        if not settings:
-            return jsonify({"error": "Error", "message": f"No settings for project {project_name}"}), 404
-                
-    if not selectedStories:
-         return jsonify({"error": "Error", "message": "Please select at least one user story"})
-    elif not context:
-         return jsonify({"error": "Error", "message": "Please enter a valid context."})
-    global allGeneratedScenarios
-    global contentAppend 
-    for story in selectedStories:
-            # print(story)
-            splitedContent = story.split(":")
-            try:
-                storyid, content = splitedContent
-            except Exception as e:
-                  storyid, description, content = splitedContent 
-            # print(storyid)
-            # print(description + " "+content)
+    selected_stories = data.get('selectedStories', [])
+    project_name = request.json.get('project_name')
+    model_provider = data.get('model_provider')
 
-            ## -------Need to Validate
-            if not storyid:
-                return jsonify({"error": "Input Error", "message": "Please enter a valid JIRA ID."})
-            try:
-                jira_url = settings.get("jiraurl").strip()
-                api_key = settings.get("apikey").strip()
-                email = settings.get("jiraemail").strip()
-                url = f"{jira_url}/rest/api/2/issue/{storyid.strip()}"
-                responseMulti = requests.get(url, auth=HTTPBasicAuth(email, api_key))
-                if responseMulti.status_code == 200:
-                    issue = responseMulti.json()
-                    summary = issue["fields"]["summary"]
-                    description = issue["fields"]["description"]
-                    contentAppend.append(description)
-                else:
-                    return jsonify({"error": "Error", "message":f"Failed to retrieve issue: {responseMulti.status_code} - {responseMulti.text}"})
-            except Exception as e:
-                    return jsonify({"error": "Error",  "message": f"Failed to fetch JIRA story: {e}"})
-        
-             
-    sysContent,humanContent=validate_CheckBox(scenario,code,contentAppend,context,prompt,model_provider)
+    if not selected_stories:
+        return jsonify({"error": "Error", "message": "Please select at least one user story"}), 400
+    if not context:
+        return jsonify({"error": "Error", "message": "Please enter a valid context."}), 400
+
     try:
-        if model_provider == 'Gemini':
-            llm_key = settings.get("geminiApiKey", "").strip()
-            gemini_model = settings.get("geminiModel", "gemini-2.0-flash")
-            if not llm_key:
-                return jsonify({"error": "Error", "message": "Gemini API key missing in project settings."}), 400
-            genAIResponse = llm.geminiAI(llm_key, gemini_model, sysContent,humanContent)
+        settings = load_project_settings(project_name)
+    except (ValueError, FileNotFoundError) as e:
+        return jsonify({"error": "Error", "message": str(e)}), 404
 
-        elif(model_provider=='OpenAI'):
-            openai_endpoint = settings.get("openAIEndpoint", "").strip()
-            openai_api_key = settings.get("openAIApiKey", "").strip()
-            openai_model = settings.get("openAIModel", "gpt-35-turbo")
-            if not openai_endpoint or not openai_api_key:
-                return jsonify({"error": "Error", "message": " OpenAI details missing in project settings."}), 400
-            genAIResponse = llm.openAI_chat(openai_endpoint, openai_api_key, openai_model, sysContent,humanContent)
+    try:
+        profile = load_framework_profile(settings)
+    except Exception:
+        profile = {}
 
+    global allGeneratedScenarios, genAIResponse
+    allGeneratedScenarios = []
+    llm = LLMConnection()
+    outputs = []
 
-        elif model_provider == 'Azure':
-            azure_endpoint = settings.get("azureEndpoint", "").strip()
-            azure_api_key = settings.get("azureApiKey", "").strip()
-            azure_model = settings.get("azureModel", "gpt-35-turbo")
-            azure_version = settings.get("azureVersion", "2023-05-15")
-            if not azure_endpoint or not azure_api_key:
-                return jsonify({"error": "Error", "message": "Azure OpenAI details missing in project settings."}), 400
-            genAIResponse = llm.azureOpenAI(azure_endpoint, azure_api_key, azure_version, azure_model, sysContent,humanContent)
+    for story_label in selected_stories:
+        try:
+            block, story_key, _summary = _generate_story_from_label(
+                project_name, model_provider, settings, profile, story_label,
+                scenario, code, context, prompt, llm=llm,
+            )
+            outputs.append(block)
+            allGeneratedScenarios.append(block)
+        except ValueError as e:
+            return jsonify({"error": "Error", "message": str(e)}), 400
+        except Exception as e:
+            key = _extract_jira_key(story_label) or story_label
+            return jsonify({"error": "Error", "message": f"Failed to generate for {key}: {e}"}), 500
 
-        else:
-            return jsonify({"error": "Error", "message": "Invalid model provider specified."}), 400
-
-        scenarios = str(genAIResponse).strip().replace("```java", "").replace("```", "").replace("```gherkin", "").replace("gherkin","")
-        scenarios = re.sub(r'Description.*?$', '', scenarios, flags=re.DOTALL)
-        scenarios = re.sub(r'Remember.*?$', '', scenarios, flags=re.DOTALL)
-        allGeneratedScenarios.append("\n"+scenarios +"------------------End---------------------\n")
-    except Exception as e:
-                return jsonify({"error": "Error", "message": f"Failed to generate scenarios: {e}"})        
-    return jsonify({"message": allGeneratedScenarios}) 
+    genAIResponse = "\n".join(outputs)
+    if not genAIResponse.strip():
+        return jsonify({
+            "error": "Error",
+            "message": "LLM returned empty output for all selected stories.",
+        }), 502
+    return jsonify({"message": genAIResponse})
 
 def split_generated_content(content):
-        # Split the content into scenarios, step definitions, and page objects
-        scenarios = []
-        step_defs = []
-        page_objects = []
-        lines = content.split('Section Break')
+    """Split LLM output into feature, step def, and page object sections."""
+    parsed = parse_generated_content(content or "")
+    return parsed["feature"], parsed["stepDef"], parsed["pageObject"]
 
-        for line in lines:
-            if "Feature:" in line:
-                scenarios.append(line)
-            elif "Step Definition Code" in line:
-                step_defs.append(line)
-            elif "Page Object Code" in line:
-                page_objects.append(line)
 
-        return '\n'.join(scenarios), '\n'.join(step_defs), '\n'.join(page_objects)
+def get_export_paths(project_name: str) -> tuple:
+    """Return (base_path, feature_dir, step_def_dir, page_object_dir) for export."""
+    settings = load_project_settings(project_name)
+    profile = load_framework_profile(settings)
+    template = get_template(profile.get("frameworkType", "custom"))
+    output_structure = template.get("outputStructure", {})
+
+    if profile.get("enabled") and profile.get("repoPath"):
+        base = profile["repoPath"].strip()
+        feature_dir = os.path.join(base, profile.get("featurePath") or output_structure.get("featureDir", "features"))
+        step_def_dir = os.path.join(base, profile.get("stepDefPath") or output_structure.get("stepDefDir", "step_definitions"))
+        page_object_dir = os.path.join(base, profile.get("pageObjectPath") or output_structure.get("pageObjectDir", "page_objects"))
+    else:
+        base = settings.get("outputpath", "").strip()
+        feature_dir = os.path.join(base, output_structure.get("featureDir", "features"))
+        step_def_dir = os.path.join(base, output_structure.get("stepDefDir", "step_definitions"))
+        page_object_dir = os.path.join(base, output_structure.get("pageObjectDir", "page_objects"))
+
+    return base, feature_dir, step_def_dir, page_object_dir
+
+
+@app.route('/framework/templates', methods=['GET', 'POST'])
+def framework_templates():
+    """List or create automation framework templates."""
+    user_file = get_user_file_path()
+
+    if request.method == 'GET':
+        return jsonify({"templates": list_templates(user_file)})
+
+    data = request.json or {}
+    label = (data.get("label") or "").strip()
+    if not label:
+        return jsonify({"error": "Framework name is required."}), 400
+
+    template = build_custom_template(data)
+    base_key = slugify_label(label)
+    custom = get_custom_templates(user_file)
+    template_key = ensure_unique_key(base_key, custom)
+
+    try:
+        save_custom_template(user_file, template_key, template)
+        return jsonify({
+            "message": f"Framework type '{label}' added.",
+            "template": {"key": template_key, "label": label, "custom": True},
+            "templates": list_templates(user_file),
+        })
+    except OSError as e:
+        return jsonify({"error": f"Failed to save framework type: {e}"}), 500
+
+
+@app.route('/framework/status', methods=['GET'])
+def framework_status():
+    """Return framework index status for a project."""
+    project_name = request.args.get('project_name')
+    if not project_name:
+        return jsonify({"error": "Project name is required"}), 400
+    try:
+        settings = load_project_settings(project_name)
+        profile = load_framework_profile(settings)
+        indexer = FrameworkIndexer(project_name, profile)
+        stats = indexer.get_stats()
+        return jsonify({
+            "enabled": profile.get("enabled", False),
+            "frameworkType": profile.get("frameworkType"),
+            "repoPath": profile.get("repoPath"),
+            **stats,
+        })
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route('/framework/rag-search', methods=['POST'])
+def framework_rag_search():
+    """Semantic search over indexed framework artifacts (TF-IDF RAG)."""
+    data = request.json or {}
+    project_name = data.get("project_name")
+    query = (data.get("query") or "").strip()
+    top_k = min(int(data.get("top_k", 8)), 20)
+
+    if not project_name:
+        return jsonify({"error": "Project name is required"}), 400
+    if not query:
+        return jsonify({"error": "Search query is required"}), 400
+
+    try:
+        settings = load_project_settings(project_name)
+        profile = load_framework_profile(settings)
+        indexer = FrameworkIndexer(project_name, profile)
+        rag = indexer.get_rag_store()
+        results = rag.search(query, top_k=top_k)
+        return jsonify({
+            "query": query,
+            "count": len(results),
+            "results": results,
+            "totalChunks": rag.chunk_count,
+        })
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route('/framework/retrieval-summary', methods=['POST'])
+def framework_retrieval_summary():
+    """Preview RAG + AST matches for a user story (reuse report)."""
+    data = request.json or {}
+    project_name = data.get("project_name")
+    story_text = (data.get("story_text") or "").strip()
+
+    if not project_name:
+        return jsonify({"error": "Project name is required"}), 400
+    if not story_text:
+        return jsonify({"error": "Story text is required"}), 400
+
+    try:
+        settings = load_project_settings(project_name)
+        profile = load_framework_profile(settings)
+        builder = FrameworkContextBuilder(project_name, profile)
+        summary = builder.get_retrieval_summary(story_text)
+        return jsonify(summary)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route('/framework/sync', methods=['POST'])
+def framework_sync():
+    """Index the client framework repository on disk."""
+    data = request.json or {}
+    project_name = data.get('project_name')
+    if not project_name:
+        return jsonify({"error": "Project name is required"}), 400
+
+    try:
+        user_file = get_user_file_path()
+        with open(user_file, 'r') as f:
+            raw_data = json.load(f)
+        all_projects, custom_meta = split_user_data(raw_data)
+
+        settings = all_projects.get(project_name)
+        if not settings:
+            return jsonify({"error": f"No settings for project {project_name}"}), 404
+
+        profile = load_framework_profile(settings)
+        if not profile.get("enabled"):
+            return jsonify({"error": "Framework integration is not enabled for this project."}), 400
+
+        indexer = FrameworkIndexer(project_name, profile)
+        full_sync = bool(data.get("full_sync", False))
+        result = indexer.sync(quick=not full_sync)
+        stats = result["stats"]
+
+        if "framework" not in settings:
+            settings["framework"] = {}
+        settings["framework"]["lastSyncedAt"] = stats["syncedAt"]
+        settings["framework"]["indexStats"] = stats
+        all_projects[project_name] = settings
+
+        with open(user_file, 'w') as f:
+            json.dump(merge_user_data(all_projects, custom_meta), f, indent=2)
+
+        return jsonify({
+            "message": (
+                f"Framework indexed successfully: "
+                f"{stats['featureCount']} features, "
+                f"{stats['stepDefCount']} step defs, "
+                f"{stats['pageObjectCount']} page objects, "
+                f"{stats['totalSteps']} steps, "
+                f"{stats.get('astStepCount', 0)} AST steps, "
+                f"{stats.get('ragChunkCount', 0)} RAG chunks."
+            ),
+            "stats": stats,
+        })
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"error": f"Framework sync failed: {str(e)}"}), 500
+
+
+@app.route('/framework/discover-paths', methods=['POST'])
+def framework_discover_paths():
+    """Auto-detect framework folder paths from a local repo."""
+    data = request.json or {}
+    repo_path = (data.get("repoPath") or "").strip()
+    framework_type = data.get("frameworkType", "cucumber-java-selenium")
+    if not repo_path:
+        return jsonify({"error": "Repo path is required"}), 400
+    if not os.path.isdir(repo_path):
+        return jsonify({"error": f"Path does not exist: {repo_path}"}), 400
+    discovered = discover_framework_paths(repo_path, framework_type)
+    return jsonify({"discovered": discovered})
+
+
+@app.route('/framework/apply-template', methods=['POST'])
+def framework_apply_template():
+    """Return default paths for a framework template type."""
+    data = request.json or {}
+    template_key = data.get('frameworkType', 'custom')
+    template = get_template(template_key)
+    return jsonify({
+        "frameworkFeaturePath": template.get("featurePath", ""),
+        "frameworkStepDefPath": template.get("stepDefPath", ""),
+        "frameworkPageObjectPath": template.get("pageObjectPath", ""),
+        "frameworkSupportPath": template.get("supportPath", ""),
+        "frameworkBasePackage": template.get("basePackage", ""),
+        "frameworkLanguage": template.get("language", "java"),
+    })
+
+
+def _get_framework_context_for_project(project_name: str):
+    """Load settings, profile, and indexer for a project."""
+    settings = load_project_settings(project_name)
+    profile = load_framework_profile(settings)
+    indexer = FrameworkIndexer(project_name, profile)
+    return settings, profile, indexer
+
+
+@app.route('/framework/preview-changes', methods=['POST'])
+def framework_preview_changes():
+    """Preview file diffs for generated content against the framework."""
+    data = request.json or {}
+    project_name = data.get('project_name')
+    content = data.get('content', '')
+    story_hint = data.get('story_hint', '')
+
+    if not project_name:
+        return jsonify({"error": "Project name is required"}), 400
+    if not content.strip():
+        return jsonify({"error": "No generated content to analyze."}), 400
+
+    try:
+        settings, profile, indexer = _get_framework_context_for_project(project_name)
+        if not profile.get("enabled"):
+            return jsonify({"error": "Enable framework integration in settings first."}), 400
+        repo_path = profile.get("repoPath", "").strip()
+        if not repo_path:
+            return jsonify({"error": "Framework folder path is not configured."}), 400
+
+        catalog = indexer.get_file_catalog()
+        planner = ChangePlanner(repo_path, profile, catalog)
+        plan = planner.plan_changes(content, story_hint)
+
+        for change in plan.get("changes", []):
+            change.pop("existingContent", None)
+            change.pop("generatedContent", None)
+            change.pop("absolutePath", None)
+
+        return jsonify(plan)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"error": f"Failed to preview changes: {str(e)}"}), 500
+
+
+@app.route('/framework/apply-changes', methods=['POST'])
+def framework_apply_changes():
+    """Write accepted framework changes to the local repo."""
+    data = request.json or {}
+    project_name = data.get('project_name')
+    changes = data.get('changes', [])
+    story_key = data.get('storyKey', 'STORY')
+
+    if not project_name:
+        return jsonify({"error": "Project name is required"}), 400
+    if not changes:
+        return jsonify({"error": "No changes to apply."}), 400
+
+    try:
+        settings, profile, _ = _get_framework_context_for_project(project_name)
+        repo_path = profile.get("repoPath", "").strip()
+        if not repo_path:
+            return jsonify({"error": "Framework folder path is not configured."}), 400
+
+        applier = ChangeApplier(project_name, repo_path, profile)
+        result = applier.apply(changes, story_key, action_label="apply_local")
+        return jsonify(result)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"error": f"Failed to apply changes: {str(e)}"}), 500
+
+
+@app.route('/framework/create-pr', methods=['POST'])
+def framework_create_pr():
+    """Create a GitHub pull request with framework changes."""
+    data = request.json or {}
+    project_name = data.get('project_name')
+    changes = data.get('changes', [])
+    story_key = data.get('storyKey', 'STORY')
+
+    if not project_name:
+        return jsonify({"error": "Project name is required"}), 400
+    if not changes:
+        return jsonify({"error": "No changes to commit."}), 400
+
+    try:
+        settings, profile, indexer = _get_framework_context_for_project(project_name)
+        result = create_pr_for_changes(project_name, settings, changes, story_key)
+        indexer.sync()
+        return jsonify({
+            "success": True,
+            "message": f"Pull request created: {result.get('prUrl')}",
+            **result,
+        })
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except requests.HTTPError as e:
+        detail = ""
+        try:
+            detail = e.response.json().get("message", str(e))
+        except Exception:
+            detail = str(e)
+        return jsonify({"error": f"GitHub API error: {detail}"}), 502
+    except Exception as e:
+        return jsonify({"error": f"Failed to create PR: {str(e)}"}), 500
+
+
+@app.route('/framework/history', methods=['GET'])
+def framework_history():
+    """Return recent framework sync and apply history."""
+    project_name = request.args.get('project_name')
+    if not project_name:
+        return jsonify({"error": "Project name is required"}), 400
+
+    try:
+        store = HistoryStore(project_name)
+        return jsonify({
+            "timeline": store.load_timeline(limit=50),
+            "changes": store.load_change_history()[:20],
+        })
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 
 @app.route('/spinner')
 def spinner():
+    """Return HTML fragment for the loading spinner overlay."""
     return render_template('Spinner.html')
 
 @app.route('/saveto_local', methods=['GET','POST'])
 def save_to_local(): 
+    """Export generated content to the configured local output path."""
     try:
-        project_name = request.json.get('project_name')  # Get from request
-        userName = info.current_user()  # Or get from session
-        user_file = f"UserDetails/{userName.replace('.', '')}.json"
-       
-        with open(user_file, 'r') as f:
-            all_projects = json.load(f)
-            settings = all_projects.get(project_name)
-            if not settings:
-                return jsonify({"error": "Error", "message": f"No settings for project {project_name}"}), 404
-        output_path = settings.get("outputpath").strip()        
-            # Create directories if they don't exist
-        feature_dir = os.path.join(output_path, "features")
-        step_def_dir = os.path.join(output_path, "step_definitions")
-        page_object_dir = os.path.join(output_path, "page_objects")
+        project_name = request.json.get('project_name')
+        if not project_name:
+            return jsonify({"error": "Project name is required"}), 400
+
+        _, feature_dir, step_def_dir, page_object_dir = get_export_paths(project_name)
 
         os.makedirs(feature_dir, exist_ok=True)
         os.makedirs(step_def_dir, exist_ok=True)
@@ -559,7 +1177,6 @@ def save_to_local():
             return jsonify({"message": "Successfully saved to local directory"})
         else: 
             for content in allGeneratedScenarios:
-                # ngdps=scenarios.split("End")
                 jira_id_all="NGDP_"+extract_number(content)
                 scenarios,step_defs,page_objects=split_generated_content(content)
 
@@ -573,13 +1190,13 @@ def save_to_local():
 
             return jsonify({"message": "Successfully saved to local directory"})
 
-        # return jsonify({"message": "Scenarios saved to local directory"})
     except Exception as e:
         return jsonify({"message": "Error saving to local directory", "error": str(e)})
 
 
 
 def extract_number(ngdp_string):
+    """Extract numeric suffix from generated content markers."""
     match = re.match(r'NGDP-(\d+)', ngdp_string)
     if match:
         return match.group(1)
@@ -588,88 +1205,103 @@ def extract_number(ngdp_string):
         
 @app.route('/savetogithub', methods=['GET','POST'])   
 def save_to_github():
-        try:
-            github_token = jsonFile["github_token"].strip()
-            if not github_token:
-                return "GitHub access token is not set."
-            # Debugging: Print part of the token
-            print(f"Using GitHub token: {github_token[:4]}...{github_token[-4:]}")
-            repo_owner = "pradeep021984"
-            repo_name = jsonFile["repository_name"].strip()
-            headers = {
-                "Authorization": f"token {github_token}",
-                "Accept": "application/vnd.github.v3+json"
+    """Commit and push generated content to GitHub."""
+    try:
+        project_name = (request.json or {}).get('project_name')
+        if not project_name:
+            return jsonify({"error": "Project name is required"}), 400
+
+        settings = load_project_settings(project_name)
+        profile = load_framework_profile(settings)
+        github_token = settings.get("githubtoken", "").strip()
+        repo_name = settings.get("repositoryname", "").strip()
+        repo_owner = settings.get("githubowner", "").strip()
+
+        if not github_token:
+            return jsonify({"error": "GitHub access token is not set."}), 400
+        if not repo_name:
+            return jsonify({"error": "Repository name is not set."}), 400
+        if not repo_owner:
+            return jsonify({"error": "GitHub owner is not set in project settings."}), 400
+
+        template = get_template(profile.get("frameworkType", "custom"))
+        output_structure = template.get("outputStructure", {})
+        feature_prefix = profile.get("featurePath") or output_structure.get("featureDir", "features")
+        step_prefix = profile.get("stepDefPath") or output_structure.get("stepDefDir", "step_definitions")
+        page_prefix = profile.get("pageObjectPath") or output_structure.get("pageObjectDir", "page_objects")
+
+        headers = {
+            "Authorization": f"token {github_token}",
+            "Accept": "application/vnd.github.v3+json"
+        }
+        if genAIResponse:
+            scenarios, step_defs, page_objects = split_generated_content(genAIResponse)
+            files = {
+                f"{feature_prefix}/{jira_id}_scenarios.feature": scenarios,
+                f"{step_prefix}/{jira_id}_step_defs.java": step_defs,
+                f"{page_prefix}/{jira_id}_page_objects.java": page_objects
             }
-            if genAIResponse:
-                scenarios,step_defs,page_objects=split_generated_content(genAIResponse)
+            for file_path, content in files.items():
+                url = f"https://api.github.com/repos/{repo_owner}/{repo_name}/contents/{file_path}"
+                responseContnet = requests.get(url, headers=headers)
+                if responseContnet.status_code == 200:
+                    sha = responseContnet.json()["sha"]
+                    data = {
+                        "message": f"Update {file_path}",
+                        "content": base64.b64encode(content.encode()).decode(),
+                        "sha": sha
+                    }
+                else:
+                    data = {
+                        "message": f"Create {file_path}",
+                        "content": base64.b64encode(content.encode()).decode(),
+                        "branch": "main",
+                    }
+
+                response = requests.put(url, headers=headers, json=data)
+                if response.status_code not in [200, 201]:
+                    return jsonify({"message": f"Failed to save {file_path} to GitHub: {response.status_code} - {response.text}"})
+            return jsonify({"message": "Successfully saved to GitHub"})
+        else:
+            for content in allGeneratedScenarios:
+                user_id = "NGDP_" + extract_number(content)
+                scenarios, step_defs, page_objects = split_generated_content(content)
                 files = {
-                        f"features/{jira_id}_scenarios.feature": scenarios,
-                        f"step_definitions/{jira_id}_step_defs.java": step_defs,
-                        f"page_objects/{jira_id}_page_objects.java": page_objects
+                    f"{feature_prefix}/{user_id}_scenarios.feature": scenarios,
+                    f"{step_prefix}/{user_id}_step_defs.java": step_defs,
+                    f"{page_prefix}/{user_id}_page_objects.java": page_objects
                 }
-                for file_path, content in files.items():
-                    url = f"https://api.github.com/repos/{repo_owner}/{repo_name}/contents/{file_path}"
-                    responseContnet = requests.get(url, headers=headers)
-                    print(f"GET {url} - Status Code: {responseContnet.status_code}")  # Debugging: Print status code
-                    if responseContnet.status_code == 200:
-                        sha = responseContnet.json()["sha"]
-                        data = {
-                            "message": f"Update {file_path}",
-                            "content": base64.b64encode(content.encode()).decode(),
-                            "sha": sha
-                        }
-                    else:
-                        data = {
-                            "message": f"Create {file_path}",
-                            "content": base64.b64encode(content.encode()).decode(),
-                            "branch": "main",
-                        }
 
-                    response = requests.put(url, headers=headers, json=data)
-                    print(f"PUT {url} - Status Code: {responseContnet.status_code}")  # Debugging: Print status code
-                    if responseContnet.status_code not in [200, 201]:
-                        return jsonify({"message":f"Failed to save {file_path} to GitHub: {responseContnet.status_code} - {responseContnet.text}"})
-                return jsonify({"message": "Successfully saved to local directory"})
-            else:
-                for content in allGeneratedScenarios:
-                     user_id="NGDP_"+extract_number(content)
-                     scenarios,step_defs,page_objects=split_generated_content(content)
-                     files = {
-                        f"features/{user_id}_scenarios.feature": scenarios,
-                        f"step_definitions/{user_id}_step_defs.java": step_defs,
-                        f"page_objects/{user_id}_page_objects.java": page_objects
-                        }
+            for file_path, content in files.items():
+                url = f"https://api.github.com/repos/{repo_owner}/{repo_name}/contents/{file_path}"
+                response = requests.get(url, headers=headers)
+                if response.status_code == 200:
+                    sha = response.json()["sha"]
+                    data = {
+                        "message": f"Update {file_path}",
+                        "content": base64.b64encode(content.encode()).decode(),
+                        "sha": sha
+                    }
+                else:
+                    data = {
+                        "message": f"Create {file_path}",
+                        "content": base64.b64encode(content.encode()).decode(),
+                        "branch": "main"
+                    }
 
-                for file_path, content in files.items():
-                    url = f"https://api.github.com/repos/{repo_owner}/{repo_name}/contents/{file_path}"
-                    response = requests.get(url, headers=headers)
-                    print(f"GET {url} - Status Code: {response.status_code}")  # Debugging: Print status code
-                    if response.status_code == 200:
-                        sha = response.json()["sha"]
-                        data = {
-                            "message": f"Update {file_path}",
-                            "content": base64.b64encode(content.encode()).decode(),
-                            "sha": sha
-                        }
-                    else:
-                        data = {
-                            "message": f"Create {file_path}",
-                            "content": base64.b64encode(content.encode()).decode(),
-                            "branch": "main"
-                        }
-
-                    response = requests.put(url, headers=headers, json=data)
-                    print(f"PUT {url} - Status Code: {response.status_code}")  # Debugging: Print status code
-                    if response.status_code not in [200, 201]:
-                        return jsonify({"message":f"Failed to save {file_path} to GitHub: {response.status_code} - {response.text}"})
-        except Exception as e: 
-            return jsonify({"message":f"Failed to save to GitHub: {str(e)}"})
+                response = requests.put(url, headers=headers, json=data)
+                if response.status_code not in [200, 201]:
+                    return jsonify({"message": f"Failed to save {file_path} to GitHub: {response.status_code} - {response.text}"})
+            return jsonify({"message": "Successfully saved to GitHub"})
+    except Exception as e:
+        return jsonify({"message": f"Failed to save to GitHub: {str(e)}"})
 @app.route('/save_settings', methods=['GET','POST'])
 def save_settings():
+    """Persist project settings including Jira, LLM, and framework config."""
     global userName
     data = request.json
     project_name = data.get('project_name')
-    userName = info.current_user()  # Or get from session
+    userName = info.current_user()
     user_file = f"UserDetails/{userName.replace('.', '')}.json"
     if not project_name:
         return jsonify({"message": "Project name is required"}), 400
@@ -679,9 +1311,16 @@ def save_settings():
     try:
         try:
             with open(user_file, 'r') as file:
-                all_projects = json.load(file)
+                raw_data = json.load(file)
         except FileNotFoundError:
-            all_projects = {}
+            raw_data = {}
+
+        all_projects, custom_meta = split_user_data(raw_data)
+        existing = all_projects.get(project_name, {})
+        framework_config = save_framework_profile(data)
+        if existing.get("framework", {}).get("lastSyncedAt"):
+            framework_config["lastSyncedAt"] = existing["framework"]["lastSyncedAt"]
+            framework_config["indexStats"] = existing["framework"].get("indexStats", {})
 
         all_projects[project_name] = {
             "jiraurl": data.get("jiraurl"),
@@ -698,12 +1337,21 @@ def save_settings():
             "geminiModel": data.get("geminimodel"),
             "geminiApiKey": data.get("geminiapikey"),
             "githubtoken": data.get("githubtoken"),
+            "githubowner": data.get("githubowner"),
             "repositoryname": data.get("repositoryname"),
-            "outputpath": data.get("outputpath")
+            "outputpath": data.get("outputpath"),
+            "framework": framework_config,
         }
 
         with open(user_file, 'w') as file:
-            json.dump(all_projects, file, indent=2)
+            json.dump(merge_user_data(all_projects, custom_meta), file, indent=2)
+
+        if framework_config.get("enabled") and framework_config.get("repoPath"):
+            try:
+                indexer = FrameworkIndexer(project_name, load_framework_profile({"framework": framework_config}))
+                indexer.sync(quick=True)
+            except Exception:
+                pass
 
         return jsonify({"message": "Settings saved successfully"})
 
@@ -711,132 +1359,191 @@ def save_settings():
         return jsonify({"message": f"Error saving settings: {str(e)}"}), 500
 
 
-@app.route('/saveContext', methods=['GET','POST'])
-def save_context(): 
+@app.route('/context-prompt', methods=['GET'])
+def get_context_prompt():
+    """Return saved context and prompt for a project."""
+    project_name = request.args.get('project_name', '').strip()
+    if not project_name:
+        return jsonify({"error": "Error", "message": "No project specified."}), 400
     try:
-        return jsonify({"message": " context successfully saved "})
-    except Exception as e:
-        return jsonify({"message": "Error saving to context", "error": str(e)})
-   
-  # TODO:  Analyze the all defect
-@app.route("/analyze_defect",methods=['POST'])
-def analyze():
-
-    defect = request.json.get('content')
-    project_name = request.json.get('project_name')
-    userName = info.current_user()
-    user_file = f"UserDetails/{userName.replace('.', '')}.json"
-    with open(user_file, 'r') as f:
-            all_projects = json.load(f)
-            settings = all_projects.get(project_name)
-            if not settings:
-                return jsonify({"error": "Error", "message": f"No settings for project {project_name}"}), 404
-    jira_url = settings.get("jiraurl", "").strip().rstrip("/")
-    api_key = settings.get("apikey", "").strip()
-    email = settings.get("jiraemail", "").strip()
-    stories = read_all_user_stories(jira_url,api_key,email)
-    if not stories:
-        return {"error": "No user stories found"}
- 
-    
-    normalized = normalize_all_stories(stories)
-    preview = build_story_text(normalized)
-
-    # print(normalized)
-   
- 
-    prompt = f"""
-    You are a QA expert in e-commerce applications.
- 
-    IMPORTANT:
-    - Return ONLY valid JSON
-    - Do NOT add explanation, text, or markdown
-    - Do NOT wrap in ```json
- 
-    Format:
-    {{
-    "impacted_modules": [""],
-    "impacted_functionalities": [""],
-    "test_scenarios": [""],
-    "severity": ""
-    }}
- 
-    Defect:
-    {defect}
- 
-    User Stories:
-    {stories}
- 
-    Tasks:
-    1. Identify impacted modules
-    2. Identify impacted functionalities
-    3. Suggest test scenarios
-    4. Provide severity
-    5. Mention platform impact
- 
-    Output strictly in JSON.
-    """
- 
-    client = AzureOpenAI(
-        api_key="",
-        api_version="",  # check the latest supported API version
-        azure_endpoint=""
-    )
-
-    response = client.chat.completions.create(
-        model="gpt-35-turbo",
-        messages=[
-            {"role": "system", "content": "You are a QA expert."},
-            {"role": "user", "content": prompt}
-        ]
-    )
-    
-
-    try:
-        result = json.loads(response.choices[0].message.content)
-    except Exception as e:
-        return jsonify({"error": "Invalid JSON format"}), 400
-    
-    response = {
-    "impacted_modules": result.get("impacted_modules", []),
-    "impacted_functionalities": result.get("impacted_functionalities", []),
-    "test_scenarios": result.get("test_scenarios", []),
-    "severity": result.get("severity", ""),
-    "platform_impact": result.get("platform_impact", "")
-}
-
-    # Extract required fields
-    formatted_text = f"""
-    Impact Analysis Result
-
-    Impacted Functionalities
-    {chr(10).join(response["impacted_functionalities"])}
-
-    Test Scenarios
-    {chr(10).join(response["test_scenarios"])}
-
-    Modules
-    {chr(10).join(response["impacted_modules"])}
-
-    Severity
-    {response["severity"]}
-
-    Platform Impact
-    {response["platform_impact"]}
-    """
-
+        settings = load_project_settings(project_name)
+    except (ValueError, FileNotFoundError) as e:
+        return jsonify({"error": "Error", "message": str(e)}), 404
+    cp = settings.get("contextPrompt") or {}
     return jsonify({
-        "message": formatted_text.strip(),
-        "formatted": formatted_text.strip()
+        "context": cp.get("context", ""),
+        "prompt": cp.get("prompt", ""),
     })
 
-    # return jsonify({"message": response.choices[0].message.content}) 
-    
-    
-    
-    
+
+@app.route('/saveContext', methods=['GET','POST'])
+def save_context():
+    """Persist user context and prompt for a project."""
+    try:
+        data = request.json or {}
+        project_name = data.get('project_name')
+        context = data.get('context', '')
+        prompt = data.get('prompt', '')
+
+        if project_name and (context or prompt):
+            user_file = get_user_file_path()
+            try:
+                with open(user_file, 'r') as f:
+                    raw_data = json.load(f)
+                all_projects, custom_meta = split_user_data(raw_data)
+                if project_name in all_projects:
+                    all_projects[project_name]['contextPrompt'] = {
+                        'context': context,
+                        'prompt': prompt,
+                    }
+                    with open(user_file, 'w') as f:
+                        json.dump(merge_user_data(all_projects, custom_meta), f, indent=2)
+            except (FileNotFoundError, OSError):
+                pass
+
+        return jsonify({"message": "Context and prompt saved successfully."})
+    except Exception as e:
+        return jsonify({"message": "Error saving context", "error": str(e)}), 500
+   
+@app.route("/impact/preview", methods=["GET"])
+def impact_preview():
+    """Return JQL and story count for impact analysis UI."""
+    project_name = request.args.get("project_name", "").strip()
+    if not project_name:
+        return jsonify({"error": "Error", "message": "No project specified."}), 400
+    try:
+        jira = load_jira_settings(project_name)
+    except ValueError as e:
+        return jsonify({"error": "Error", "message": str(e)}), 400
+
+    try:
+        issues = search_jira_issues(
+            jira["jira_url"], jira["email"], jira["api_key"], jira["jql_query"],
+            fields=["summary", "status", "issuetype"],
+        )
+        return jsonify({
+            "jql_query": jira["jql_query"],
+            "story_count": len(issues),
+            "jira_fetch_cap": MAX_IMPACT_JIRA_ISSUES,
+        })
+    except Exception as e:
+        return jsonify({"error": "Error", "message": f"Failed to fetch Jira stories: {e}"}), 500
+
+
+@app.route("/analyze_defect", methods=["POST"])
+def analyze():
+    """Run defect impact analysis using Jira JQL stories and framework test cases."""
+    data = request.json or {}
+    defect = (data.get("content") or "").strip()
+    project_name = data.get("project_name")
+    model_provider = data.get("model_provider", "Azure")
+    jql_override = (data.get("jql_query") or "").strip()
+
+    if not defect:
+        return jsonify({"error": "Error", "message": "Please describe the defect."}), 400
+    if not project_name:
+        return jsonify({"error": "Error", "message": "No project specified."}), 400
+
+    try:
+        settings = load_project_settings(project_name)
+        jira = load_jira_settings(project_name)
+    except (ValueError, FileNotFoundError) as e:
+        return jsonify({"error": "Error", "message": str(e)}), 404
+
+    jql_query = jql_override or jira["jql_query"]
+    if not jql_query:
+        return jsonify({"error": "Error", "message": "JQL query is empty. Set it in Settings."}), 400
+
+    try:
+        issues = search_jira_issues(
+            jira["jira_url"], jira["email"], jira["api_key"], jql_query,
+            fields=["summary", "description", "status", "components", "issuetype"],
+        )
+    except Exception as e:
+        return jsonify({"error": "Error", "message": f"Failed to fetch Jira stories: {e}"}), 500
+
+    if not issues:
+        return jsonify({
+            "error": "Error",
+            "message": "No user stories found for the JQL query. Check Settings → Jira Query.",
+        }), 404
+
+    all_stories = [normalize_jira_issue(issue) for issue in issues]
+
+    # Match automation tests for top candidates, then rank full catalog for LLM
+    pre_selected = select_stories_for_analysis(
+        all_stories, defect, test_map=None, max_stories=MAX_IMPACT_TEST_MATCH,
+    )
+    selected_ids = {s["id"] for s in pre_selected}
+
+    framework_index = load_framework_index_for_project(project_name, settings)
+    rag_store = None
+    if framework_index:
+        profile = load_framework_profile(settings)
+        rag_store = FrameworkIndexer(project_name, profile).get_rag_store()
+
+    test_map = match_test_cases_for_stories(
+        pre_selected, framework_index, defect_text=defect, rag_store=rag_store,
+        relevant_story_ids=selected_ids,
+    )
+    all_ranked = rank_all_stories(all_stories, defect, test_map)
+    selected_stories = all_ranked[:MAX_IMPACT_STORIES_DETAILED]
+    stories_with_tests = sum(1 for cases in test_map.values() if cases)
+
+    context_block = build_impact_llm_context(
+        defect, selected_stories, test_map, jql_query,
+        all_stories_ranked=all_ranked,
+    )
+    system_prompt = build_impact_system_prompt()
+    human_prompt = (
+        "Analyse the defect against the user stories and linked automation tests below.\n"
+        "Identify existing tests to run and additional features that need testing.\n"
+        "Return ONLY valid JSON.\n\n"
+        f"{context_block}"
+    )
+
+    llm = LLMConnection()
+    try:
+        raw = _invoke_llm(
+            llm, model_provider, settings, system_prompt, human_prompt,
+            single_call=True, task_type="analyze",
+        )
+    except ValueError as e:
+        return jsonify({"error": "Error", "message": str(e)}), 400
+    except Exception as e:
+        return jsonify({"error": "Error", "message": f"LLM analysis failed: {e}"}), 500
+
+    try:
+        result = parse_impact_json(raw)
+    except (json.JSONDecodeError, ValueError):
+        return jsonify({
+            "error": "Error",
+            "message": "LLM returned invalid JSON. Try again or shorten the defect description.",
+            "raw": raw[:2000],
+        }), 502
+
+    meta = {
+        "project_name": project_name,
+        "jql_query": jql_query,
+        "stories_total": len(all_stories),
+        "stories_detailed": len(selected_stories),
+        "stories_analysed": len(all_stories),
+        "stories_with_tests": stories_with_tests,
+        "framework_indexed": framework_index is not None,
+        "jira_fetch_cap": MAX_IMPACT_JIRA_ISSUES,
+    }
+    formatted = format_impact_report(result, meta)
+
+    return jsonify({
+        "message": formatted,
+        "formatted": formatted,
+        "analysis": result,
+        "meta": meta,
+    })
+
 
 def extract_description(doc_dict):
+    """Parse plain-text description from Jira ADF document dict."""
     parts = []
     for block in doc_dict.get("content", []):
         if block.get("type") == "paragraph":
@@ -844,118 +1551,6 @@ def extract_description(doc_dict):
             if text.strip() and not text.lower().startswith("acceptance criteria"):
                 parts.append(text.strip())
     return " ".join(parts)
-
-
-def extract_acceptance_criteria(doc_dict):
-    criteria = []
-    for block in doc_dict.get("content", []):
-        if block.get("type") == "bulletList":
-            for item in block.get("content", []):
-                for para in item.get("content", []):
-                    text = "".join([c.get("text", "") for c in para.get("content", [])])
-                    if text.strip():
-                        criteria.append(text.strip())
-    return criteria
-
-
-def extract_module(doc_dict):
-    # Simple placeholder: infer module from title or ID later
-    return "General"
-
-
-
-def normalize_story(story_tuple):
-    doc_dict = story_tuple[2]  #  this is the dict
-    return {
-        "id": story_tuple[0],
-        "title": story_tuple[1],
-        "description": extract_description(doc_dict),
-        "module": extract_module(doc_dict),
-        "acceptance_criteria": extract_acceptance_criteria(doc_dict)
-    }
-
-
-
-def normalize_all_stories(stories):
-    return [normalize_story(story) for story in stories]
-
-def build_story_text(stories):
-    text = ""
-    for s in stories:
-        text += (
-            f"ID: {s['id']} "
-            f"Title: {s['title']} "
-            f"Desc: {s['description']} "
-            f"Module: {s['module']} "
-            f"AC: {'; '.join(s['acceptance_criteria'])}\n"
-        )
-    return text
-
-
-
-    
-def read_all_user_stories(jira_url,api_key,email):
-       
-        jql_query = "issuetype = Story AND STATUS in (OPEN)"
-        # Safety: the enhanced endpoint rejects an empty JQL (unbounded) with 400
-        if not jql_query:
-            return jsonify({"error": "Error", "message": "JQL query is empty in settings"}), 400
- 
-        url = f"{jira_url}/rest/api/3/search/jql"
-        headers = {"Accept": "application/json","Content-Type": "application/json"}
- 
-        # Ask only for what we need; 'key' and 'id' come regardless
-        base_params = {
-            "jql": jql_query,
-            "fields": ["summary,description"],  # request both fields# add more fields if needed
-            "maxResults": 50         # server may cap; we'll page with nextPageToken
-        }
-        all_issues = []
-        next_page_token = None
-        while True:
-            params = dict(base_params)
-            if next_page_token:
-                params["nextPageToken"] = next_page_token
- 
-            response = requests.get(
-                url,
-                headers=headers,
-                verify=False,
-                auth=HTTPBasicAuth(email, api_key),
-                params=params,
-                timeout=60
-            )
- 
-            if response.status_code != 200:
-                raise Exception(f"Failed to retrieve issues: {response.status_code} - {response.text}")
- 
-            data = response.json()
-            issues = data.get("issues", [])
-            all_issues.extend(issues)
- 
-            # Enhanced pagination
-            next_page_token = data.get("nextPageToken")
-            is_last = data.get("isLast")
- 
-            if next_page_token:
-                continue
-            if is_last is True or not issues:
-                break
-            
-        # Build the list you actually need
-        # Build the list you actually need
-        # all_user_stories = [
-        #         (
-        #             issue["key"],
-        #             issue["fields"].get("summary"),
-        #             issue["fields"].get("description")  # access description correctly
-        #         )
-        #         for issue in all_issues
-        #     ]
-        all_user_stories = [(issue["key"], issue["fields"]["summary"], issue["fields"]["description"]) for issue in all_issues]  
-        
-        
-        return all_user_stories  
 
 
 if __name__ == '__main__':

@@ -8,7 +8,6 @@
     <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons/font/bootstrap-icons.css" rel="stylesheet">
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.2.3/dist/css/bootstrap.min.css" rel="stylesheet"
         integrity="sha384-rbsA2VBKQhggwzxH7pPCaAqO46MgnOM80zW1RWuH61DGLwZJEdK2Kadq2F9CUG65" crossorigin="anonymous">
-    <link href="https://stackpath.bootstrapcdn.com/bootstrap/4.5.2/css/bootstrap.min.css" rel="stylesheet">
     <link rel="stylesheet" href="{{url_for('static',filename='style.css')}}">
 
 </head>
@@ -45,389 +44,571 @@
             </div>
         </div>
 
-        <div class="row bodyContent">
-            <div class="col">
-                <div class="div-options">
-                    <label> <input type="radio" class="optionelement" name="rdOptions" value="SingleStory"
-                            onclick="updateButtons()" checked> Single User Story </label>
-                    <label> <input type="radio" class="optionelement" name="rdOptions" value="MultiStory"
-                            onclick="updateButtons()"> Multi User Story </label>
-                    <label>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</label>
-                    <label>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</label>
+        <div class="app-main">
 
-                    <label>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</label>
-                    <!-- /  <div class="custom-select"> -->
-                    <!-- <div class="select-btn" onclick="toggleDropdown()">Select Project</div> -->
-                    <div class="create-testing-programs-b">
-                        <div class="frame-1000002800">
-                            <div class="frame-1000002797">
-                                <div class="frame-1000002798">
-                                    <div class="jira">Jira</div>
-                                    <div class="rectangle-4177"></div>
+            <!-- Primary navigation -->
+            <nav class="app-nav" aria-label="Main sections">
+                <button type="button" id="tab-btn-generation" class="app-nav-tab active" onclick="switchAppTab('generation')">
+                    <i class="bi bi-journal-text"></i> Test Generation
+                </button>
+                <button type="button" id="tab-btn-framework" class="app-nav-tab" onclick="switchAppTab('framework')">
+                    <i class="bi bi-folder-symlink"></i> Framework Hub
+                </button>
+                <button type="button" id="tab-btn-impact" class="app-nav-tab" onclick="switchAppTab('impact')">
+                    <i class="bi bi-graph-up-arrow"></i> Impact Analysis
+                </button>
+            </nav>
+
+            <!-- ========== TAB: Test Generation ========== -->
+            <div id="tab-panel-generation" class="app-tab-panel active">
+
+                <section class="toolbar-card">
+                    <div class="toolbar-row toolbar-row-top">
+                        <div class="toolbar-group toolbar-group-mode">
+                            <span class="toolbar-label">Story mode</span>
+                            <div class="segmented-control">
+                                <label class="segment-option">
+                                    <input type="radio" name="rdOptions" value="SingleStory" onclick="updateButtons()" checked>
+                                    <span>Single</span>
+                                </label>
+                                <label class="segment-option">
+                                    <input type="radio" name="rdOptions" value="MultiStory" onclick="updateButtons()">
+                                    <span>Multi</span>
+                                </label>
+                            </div>
+                        </div>
+                        <div class="toolbar-group toolbar-group-search">
+                            <span class="toolbar-label">Fetch stories</span>
+                            <div class="search-fetch-row">
+                                <div class="input-group custom-search-box">
+                                    <span class="input-group-text"><i class="bi bi-search"></i></span>
+                                    <input id="txtStoryID" type="text" class="form-control" placeholder="Search or enter Jira story ID">
                                 </div>
-                                <div class="frame-1000002799">
-                                    <div class="_26749948-tyioms">{{selected_project | upper}}</div>
-                                    <img id="gearIcon" class="polygon-1"
-                                        src="{{ url_for('static', filename='/images/icons8-settings-50.png') }}"
-                                        onclick="openSettingModal()" />
+                                <button type="button" class="button btn-action" id="btnUserStory" onclick="loadUserStory()">Get User Story</button>
+                            </div>
+                        </div>
+                        <div class="toolbar-group toolbar-group-jira">
+                            <div class="create-testing-programs-b">
+                                <div class="frame-1000002800">
+                                    <div class="frame-1000002797">
+                                        <div class="frame-1000002798">
+                                            <div class="jira">Jira</div>
+                                            <div class="rectangle-4177"></div>
+                                        </div>
+                                        <div class="frame-1000002799">
+                                            <div class="_26749948-tyioms">{{selected_project | upper}}</div>
+                                            <img id="gearIcon" class="polygon-1"
+                                                src="{{ url_for('static', filename='/images/icons8-settings-50.png') }}"
+                                                onclick="openSettingModal()" alt="Settings" />
+                                        </div>
+                                    </div>
                                 </div>
                             </div>
                         </div>
-                        <!-- </div> -->
-                        <div class="dropdown-content">
-                            <div onclick="selectOption('JIRA-GTF')">JIRA-GTF</div>
-                            <div onclick="selectOption('JIRA-AVIS')">JIRA-AVIS</div>
-                            <div onclick="selectOption('JIRA-GTF')">JIRA-GTF</div>
+                    </div>
+
+                    <div class="toolbar-row toolbar-row-generate">
+                        <div class="toolbar-group toolbar-group-output">
+                            <span class="toolbar-label">Output</span>
+                            <div class="checkbox-group">
+                                <label class="checkbox-pill">
+                                    <input type="checkbox" name="scenario" value="test" checked disabled>
+                                    <span>Scenario</span>
+                                </label>
+                                <label class="checkbox-pill">
+                                    <input type="checkbox" id="codebox" name="code" value="test"
+                                        {% if project_data.get('framework', {}).get('enabled') %}checked{% endif %}>
+                                    <span>Code</span>
+                                </label>
+                            </div>
+                        </div>
+                        <div class="toolbar-group toolbar-actions">
+                            <button type="button" class="button btn-secondary-action" onclick="openContextModal()">
+                                <i class="bi bi-sliders"></i> Context
+                            </button>
+                            <button type="button" class="button btn-secondary-action" onclick="clearGenerationValues()">
+                                <i class="bi bi-x-circle"></i> Clear
+                            </button>
+                            <button type="button" class="button btn-primary-action" onclick="generateScenarios()">
+                                <i class="bi bi-stars"></i> Generate
+                            </button>
+                        </div>
+                    </div>
+                </section>
+
+                <div id="generationProgressPanel" class="generation-progress-panel" hidden>
+                    <div class="generation-progress-header">
+                        <span id="generationProgressLabel" class="generation-progress-label">
+                            <i class="bi bi-stars"></i> Generating…
+                        </span>
+                        <span id="generationProgressPercent" class="generation-progress-percent">0%</span>
+                    </div>
+                    <div class="generation-progress-track" role="progressbar"
+                        aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="generationProgressTrack">
+                        <div id="generationProgressBar" class="generation-progress-fill"></div>
+                    </div>
+                    <p id="generationProgressStory" class="generation-progress-story"></p>
+                </div>
+
+                <div class="div-storycontent">
+                    <div class="box panel-box">
+                        <div class="panel-header panel-header-stories">
+                            <label class="story-check-all" id="storyCheckAllWrapper" hidden title="Select all stories">
+                                <input type="checkbox" id="checkAllStories" onchange="toggleAllStories(this.checked)">
+                            </label>
+                            <span class="panel-header-title"><i class="bi bi-list-check"></i> User Stories</span>
+                        </div>
+                        <div class="panel-body">
+                            <div class="panel-content editableDiv" id="editableDiv" contenteditable="true" data-placeholder="Story will be displayed here"></div>
+                        </div>
+                    </div>
+                    <div class="box panel-box">
+                        <div class="panel-header"><i class="bi bi-file-earmark-code"></i> Generated Output</div>
+                        <div class="panel-body">
+                            <textarea id="rightTextBox" name="rightTextBox" class="panel-content" placeholder="Scenario will be displayed here"></textarea>
                         </div>
                     </div>
                 </div>
             </div>
-        </div>
-        <div class="div-elements">
-            <!-- <input type="text" id="txtStoryID" class="txtStoryID" placeholder="Search user story ID"> -->
-            <div class="input-group custom-search-box">
-                <span class="input-group-text">
-                    <i class="bi bi-search"></i>
-                </span>
-                <input id="txtStoryID" type="text" class="form-control" placeholder="Search user story ID"
-                    style="width: 30px">
+
+            <!-- ========== TAB: Framework Hub ========== -->
+            <div id="tab-panel-framework" class="app-tab-panel">
+                <section class="toolbar-card framework-hub-card">
+                    <h3 class="page-section-title">Automation Framework</h3>
+                    <p class="page-section-desc">Sync your client framework, review AI-generated changes, and export to local folder or GitHub.</p>
+
+                    <div class="framework-hub-status">
+                        <span id="frameworkStatusBadge" class="framework-status-badge framework-status-lg" title="Framework index status">Framework: checking…</span>
+                        <small id="frameworkIndexInfo" class="framework-index-info"></small>
+                    </div>
+
+                    <div class="framework-hub-actions">
+                        <button type="button" class="button btn-action" id="btnFrameworkSync" onclick="syncFramework()">
+                            <i class="bi bi-arrow-repeat"></i> Sync Framework
+                        </button>
+                        <button type="button" class="button btn-primary-action" id="btnReviewChanges" onclick="previewFrameworkChanges()" disabled>
+                            <i class="bi bi-diff"></i> Review Changes
+                        </button>
+                        <div class="dropdown">
+                            <button class="btn btn-secondary dropdown-toggle button btn-secondary-action" type="button"
+                                id="dropdownMenuButton1" data-bs-toggle="dropdown" aria-expanded="false" disabled>
+                                <i class="bi bi-download"></i> Export
+                            </button>
+                            <ul class="dropdown-menu" aria-labelledby="dropdownMenuButton1">
+                                <li><a class="dropdown-item" href="#" onclick="saveto_local(); return false;">Save to Local</a></li>
+                                <li><a class="dropdown-item" href="#" onclick="saveto_github(); return false;">Save to GitHub / Raise PR</a></li>
+                            </ul>
+                        </div>
+                        <button type="button" class="button btn-secondary-action" onclick="openSettingModal()">
+                            <i class="bi bi-gear"></i> Framework Settings
+                        </button>
+                    </div>
+                </section>
+
+                <section class="toolbar-card framework-help-card">
+                    <h4 class="page-subsection-title">Workflow</h4>
+                    <ol class="workflow-steps">
+                        <li>Configure framework folder path in <strong>Settings</strong></li>
+                        <li>Click <strong>Sync Framework</strong> to index tests, build <strong>AST step registry</strong>, and <strong>RAG vectors</strong></li>
+                        <li>Generate tests on the <strong>Test Generation</strong> tab — AI uses semantic RAG + AST reuse</li>
+                        <li>Use <strong>Review Changes</strong> to see diffs per file</li>
+                        <li>Apply locally or export via GitHub</li>
+                    </ol>
+                </section>
             </div>
+
+            <!-- ========== TAB: Impact Analysis ========== -->
+            <div id="tab-panel-impact" class="app-tab-panel">
+                <section class="toolbar-card impact-page-card">
+                    <h3 class="page-section-title">Defect Impact Analysis</h3>
+                    <p class="page-section-desc">
+                        Fetches user stories from your Jira JQL, maps linked automation test cases from the synced framework,
+                        and analyses which tests to run and what else to validate for the given defect.
+                    </p>
+
+                    <div class="impact-form">
+                        <div class="impact-jql-row">
+                            <label for="impact-jql-query" class="field-label">Jira query (JQL)</label>
+                            <input type="text" id="impact-jql-query" class="settings-input impact-jql-input"
+                                placeholder="Uses project JQL from Settings…">
+                            <small id="impact-story-count" class="impact-story-count"></small>
+                        </div>
+
+                        <label for="impact-text-content" class="field-label">Defect description</label>
+                        <textarea id="impact-text-content" class="textarea-box" name="txtContext"
+                            placeholder="Describe the defect, steps to reproduce, affected area, and observed behavior…"></textarea>
+
+                        <div id="impactProgressPanel" class="generation-progress-panel impact-progress-panel" hidden>
+                            <div class="generation-progress-header">
+                                <span id="impactProgressLabel" class="generation-progress-label">
+                                    <i class="bi bi-search"></i> Analysing…
+                                </span>
+                                <span id="impactProgressPercent" class="generation-progress-percent"></span>
+                            </div>
+                            <div class="generation-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100">
+                                <div id="impactProgressBar" class="generation-progress-fill"></div>
+                            </div>
+                            <p id="impactProgressDetail" class="generation-progress-story"></p>
+                        </div>
+
+                        <label for="impact-text-defect" class="field-label">Analysis result</label>
+                        <textarea id="impact-text-defect" class="textarea-box impact-result-box" name="txtPrompt"
+                            placeholder="Impact report will appear here — existing tests to run, impacted features, and additional areas to test…" readonly></textarea>
+
+                        <div class="toolbar-actions impact-actions">
+                            <button type="button" class="button btn-secondary-action" onclick="loadImpactPreview()">
+                                <i class="bi bi-arrow-repeat"></i> Refresh JQL
+                            </button>
+                            <button type="button" class="button btn-primary-action" id="btnImpactAnalyse" onclick="impactAnalysisModelGenerate()">
+                                <i class="bi bi-search"></i> Analyse
+                            </button>
+                        </div>
+                    </div>
+                </section>
+            </div>
+
             <div class="overlay" id="overlay" style="display: none;">
-                <div class="spinner-border text-warning" role="status">
-                    <span class="sr-only">Loading...</span>
+                <div class="overlay-panel">
+                    <div class="spinner-border text-warning" role="status">
+                        <span class="visually-hidden">Loading…</span>
+                    </div>
+                    <p id="overlayProgressText" class="overlay-progress-text"></p>
                 </div>
             </div>
-            <button type="button" class="button" id="btnUserStory" onclick="loadUserStory()">Get User Story</button>
-            <!-- <div class="overlay" id="overlay">
-                <div class="spinner-border text-warning" role="status">
-                    <span class="sr-only">Loading...</span>
-                </div>
-            </div>
-            <script src="https://code.jquery.com/jquery-3.5.1.min.js"></script>
-            <script>
-                document.getElementById('btnUserStory').addEventListener('click', function() {
-                    ElementById('overlay').style.display = 'flex';
-                });
-            </script> -->
-            <label> <input type="checkbox" name="scenario" value="test" class="checkboxelement" checked disabled>
-                Scenario
-            </label>
-            <label> <input type="checkbox" id="codebox" name="code" value="test" class="checkboxelement"> Code </label>
-            <button type="button" class="button" onclick="openContextModal()">Context</button>
-            <!-- <div class="overlay" id="overlay">
-                <div class="spinner-border text-warning" role="status">
-                    <span class="sr-only">Loading...</span>
-                </div>
-            </div> -->
-            <button type="button" class="button" onclick="generateScenarios()">Generate</button>
 
-            <!-- <button type="button" class="button" onclick="updateProgress()">Export</button> -->
+        </div><!-- /.app-main -->
 
-            <div class="dropdown">
-                <button class="btn btn-secondary dropdown-toggle button" type="button" id="dropdownMenuButton1"
-                    data-bs-toggle="dropdown" aria-expanded="false" disabled>
-                    Export
-                </button>
-                <ul class="dropdown-menu" aria-labelledby="dropdownMenuButton1">
-                    <!-- <li><a id="savetolocal" class="dropdown-item" href="#" onclick="document.getElementById('localForm').submit();">Save to Local</a></li> -->
-                    <li><a id="savetolocal" class="dropdown-item" href="#" onclick=saveto_local()>Save to Local</a></li>
-                    <li><a id="savetogithub" class="dropdown-item" href="#" onclick=saveto_github()>Save to GitHub</a>
-                    </li>
-
-                    <!-- <li><a id="savetogithub" class="dropdown-item" href="#" onclick="document.getElementById('githubForm').submit();">Save to GitHub</a></li> -->
-                </ul>
-            </div>
-            <!-- <form id="localForm" action="{{ url_for('save_to_local') }}" method="POST"></form> -->
-            <!-- <form id="githubForm" action="{{ url_for('save_to_github') }}" method="POST"></form> -->
-            <button type="button" class="button" onclick="openImpactAnalysis()">ImpactAnalysis</button>
-
-
-
-        </div>
-        <div class="div-storycontent">
-            <div class="box">
-                <div class="editableDiv" id="editableDiv" contenteditable="true"
-                    placeholder="Story will be displayed here">
-                    <!-- <textarea id="userStory" name="leftTextBox" placeholder="Story will be displayed here"></textarea> -->
-                </div>
-            </div>
-            <div class="box">
-                <div class="textbox">
-                    <!-- <div class ="editableDiv" id="rightTextBox" contenteditable="true" placeholder="Story will be displayed here"> -->
-                    <!-- <textarea id="userStory" name="leftTextBox" placeholder="Story will be displayed here"></textarea> -->
-                    <!-- </div> -->
-                    <textarea id="rightTextBox" name="rightTextBox"
-                        placeholder="Scenario will be displayed here"></textarea>
-                </div>
-            </div>
-        </div>
         <div class="div-copyrights">
             Copyright 2024 Photon Interactive Pvt Ltd.
         </div>
     </div>
-    <script src="https://code.jquery.com/jquery-3.6.0.min.js"></script>
-    <script src="{{ url_for('static',filename='script.js')}}">
-    </script>
 
-    <!-- Bootstrap JS and dependencies -->
-    <script src="https://code.jquery.com/jquery-3.5.1.slim.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/@popperjs/core@2.9.2/dist/umd/popper.min.js"></script>
-    <script src="https://stackpath.bootstrapcdn.com/bootstrap/4.5.2/js/bootstrap.min.js"></script>
-
-    <!-- ImpactAnalysisModal -->
-    <div id="ImpactAnalysisModal" class="modal">
-
-        <div class="impact-analysys-modal-content">
-            <span class="closeImpact" onclick="closeImpactContextModal()">&times;</span>
-            <br><br>
-            <div class="div-context">
-                <textarea id="impact-text-content" class="textarea-box my-3" name="txtContext"
-                    placeholder="Describe Your Defect...">
-</textarea>
-            </div>
-            <div class="div-context">
-                <!-- <label for="impact-text-defect" class="d-flex text-white"> Prompt </label> -->
-
-
-                <textarea id="impact-text-defect" class="textarea-box my-3" name="txtPrompt"
-                    placeholder="Analysis Details">
-</textarea>
-
-
-                </textarea>
-            </div>
-            <div class="div-buttonHeader">
-                <button id="saveContextModal" class="button" onclick="impactAnalysisModelGenerate()">Analyse</button>
-            </div>
-        </div>
-    </div>
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-    <!-- Modal -->
+    <!-- Modal: Context -->
     <div id="contextModal" class="modal">
-        <div class="modal-content">
+        <div class="modal-content context-modal">
             <span class="close" onclick="closeContextModal()">&times;</span>
-            <br><br>
-            <div class="div-context">
-                <label for="txtcontext" class="d-flex text-white"> Context </label>
-                <textarea id="txtcontext" class="textarea-box my-3" name="txtContext" placeholder="">You are an expert Test Automation Engineer. 
+            <h2 class="modal-title">Context &amp; Prompt</h2>
+            <p class="context-modal-desc">Define the AI role (Context) and generation instructions (Prompt). These apply when you click <strong>Generate</strong>.</p>
 
- </textarea>
+            <div class="context-modal-body">
+                <div class="context-field">
+                    <div class="context-field-header">
+                        <label for="txtcontext" class="modal-field-label">Context — AI role</label>
+                        <span class="context-char-count" id="contextCharCount"></span>
+                    </div>
+                    <p class="context-field-hint">Who the AI should act as (e.g. senior QA engineer, BDD expert).</p>
+                    <textarea id="txtcontext" class="textarea-box context-textarea" name="txtContext" rows="4"
+                        placeholder="e.g. You are an expert Test Automation Engineer familiar with Cucumber and Page Object Model."></textarea>
+                </div>
+
+                <div class="context-field">
+                    <div class="context-field-header">
+                        <label for="txtPrompt" class="modal-field-label">Prompt — generation instructions</label>
+                        <span class="context-char-count" id="promptCharCount"></span>
+                    </div>
+                    <p class="context-field-hint">What to generate: format, coverage, and any rules for the output.</p>
+                    <div class="prompt-presets" role="group" aria-label="Prompt templates">
+                        <span class="prompt-presets-label">Quick templates:</span>
+                        <button type="button" class="prompt-preset-btn" onclick="applyPromptTemplate('bdd')">BDD Scenarios</button>
+                        <button type="button" class="prompt-preset-btn" onclick="applyPromptTemplate('bdd-code')">BDD + Code</button>
+                        <button type="button" class="prompt-preset-btn" onclick="applyPromptTemplate('manual')">Manual Tests</button>
+                    </div>
+                    <textarea id="txtPrompt" class="textarea-box prompt-textarea" name="txtPrompt" rows="12"
+                        placeholder="Describe the output format, structure, and rules for generated tests…"></textarea>
+                </div>
             </div>
-            <div class="div-context">
-                <label for="txtPrompt" class="d-flex text-white"> Prompt </label>
-                <textarea id="txtPrompt" class="textarea-box my-3" name="txtPrompt" placeholder="">
-                    Create BDD scenarios outline with examples for the given feature. Ensure that the scenarios are clear, concise, and do not contain duplicates. Follow the standard BDD structure:
-Feature: [Feature Name]
 
-A brief description of the feature.
-
-Scenario Outline: [Scenario Name]
-
-A brief description of the scenario.
-
-Given [Initial context]
-
-Describe the initial context or state.
-
-When [Event or action]
-
-Describe the event or action that triggers the scenario.
-
-Then [Expected outcome]
-
-Describe the expected outcome or result.
-
-Examples:
-
-| [Parameter 1] | [Parameter 2] | [Parameter 3] |
-|---------------|---------------|---------------|
-| Value 1       | Value 2       | Value 3       |
-| Value 4       | Value 5       | Value 6       |
-                 </textarea>
-            </div>
-            <div class="div-buttonHeader">
-                <button id="saveContextModal" class="button" onclick="saveContextModal()">Save</button>
-                <button class="button" onclick="closeContextModal()">Close</button>
+            <div class="context-modal-actions">
+                <button type="button" class="button btn-secondary-action" onclick="clearContextFields()">
+                    <i class="bi bi-x-circle"></i> Clear
+                </button>
+                <button type="button" class="button btn-secondary-action" onclick="resetContextDefaults()">
+                    <i class="bi bi-arrow-counterclockwise"></i> Reset defaults
+                </button>
+                <button type="button" id="saveContextModal" class="button btn-primary-action" onclick="saveContextModal()">
+                    <i class="bi bi-check2"></i> Save
+                </button>
+                <button type="button" class="button btn-secondary-action" onclick="closeContextModal()">Close</button>
             </div>
         </div>
     </div>
+    <!-- Changes Review Modal -->
+    <div id="changesReviewModal" class="modal">
+        <div class="modal-content changes-review-modal">
+            <span class="close" onclick="closeChangesReviewModal()">&times;</span>
+            <h2 class="modal-title">Framework Changes Preview</h2>
+            <p id="changesSummary" class="changes-summary"></p>
+            <div class="changes-bulk-actions">
+                <button type="button" class="change-btn accept" onclick="setAllChangeStatus('accepted')">Accept All</button>
+                <button type="button" class="change-btn reject" onclick="setAllChangeStatus('rejected')">Reject All</button>
+                <span id="changesSelectionSummary" class="changes-selection-summary"></span>
+            </div>
+            <div id="changesFileList" class="changes-file-list"></div>
+            <div class="div-buttonHeader changes-review-actions">
+                <button id="btnApplySelectedChanges" class="button" onclick="applyFrameworkChanges()">Apply Selected</button>
+                <button id="btnRaiseSelectedPR" class="button" onclick="raiseFrameworkPR()">Raise PR (Selected)</button>
+                <button class="button" onclick="closeChangesReviewModal()">Close</button>
+            </div>
+            <div class="changes-history-section">
+                <h4 class="modal-subtitle">Recent History</h4>
+                <div id="frameworkHistoryList" class="framework-history-list"></div>
+            </div>
+        </div>
+    </div>
+
     <!-- Setting Modal -->
     <div id="settingModal" class="modal">
-        <div class="modal-content">
-            <!-- Settings Modal Popup -->
-            <h2 style="margin-bottom: 10px; color: white;">Project Management Tool Settings</h2>
+        <div class="modal-content settings-modal">
+            <span class="close" onclick="closeSettingModal()">&times;</span>
+            <h2 class="settings-title">Project Management Tool Settings</h2>
 
-            <!-- Top horizontal row -->
-            <div style="display: flex; align-items: center; gap: 5px; margin-bottom: 5px; flex-wrap: wrap;">
-                <div style="display: flex; align-items: center; gap: 8px;">
-                    <select id="projectSelect" name="projectSelect" onchange="onProjectDropdownChange()"
-                        style="width:260px;">
-                        {% for project in projects %}
-                        <option value="{{ project }}" {% if project==selected_project %}selected{% endif %}>
-                            {{ project }}
-                        </option>
-                        {% endfor %}
-                    </select>
-                    <button onclick="addProjectToDropdown()" type="button" id="addProjectBtn"
-                        style="padding: 6px 12px; border-radius: 4px; cursor: pointer; background-color: #ECBB68; border: none; height: 32px;">
-                        +
-                    </button>
+            <div class="settings-toolbar">
+                <div class="settings-field">
+                    <label for="projectSelect" class="settings-label">Project</label>
+                    <div class="settings-inline">
+                        <select id="projectSelect" name="projectSelect" class="settings-input" onchange="onProjectDropdownChange()">
+                            {% for project in projects %}
+                            <option value="{{ project }}" {% if project==selected_project %}selected{% endif %}>{{ project }}</option>
+                            {% endfor %}
+                        </select>
+                        <button onclick="addProjectToDropdown()" type="button" id="addProjectBtn" class="settings-add-btn" title="Add project">+</button>
+                    </div>
                 </div>
-                <!-- LLM selection dropdown -->
-                <div style="display: flex; align-items: center; gap: 8px;">
-                    <label for="llmSelect">LLM:</label>
-                    <select id="llmSelect" name="llm" style="width: 100%; padding:6px; border-radius: 4px;"
-                        class="input-box1" onclick="toggleLLMFields()">
+                <div class="settings-field">
+                    <label for="llmSelect" class="settings-label">LLM Provider</label>
+                    <select id="llmSelect" name="llm" class="settings-input" onchange="toggleLLMFields()">
                         <option value="Azure" selected>Azure Open AI</option>
                         <option value="OpenAI">Open AI</option>
                         <option value="Gemini">Gemini AI</option>
                     </select>
                 </div>
             </div>
-            <div class="div-testMgmtheader"></div>
-            <div class="form-group1">Test Management Tool
 
-                <div class="form-group">
-                    <label for="txtJiraUrl" class="settingLabel">Jira Url</label>
-                    <input type="text1" id="jira_url" name="jira_url" class="input-box1"
-                        value="{{ project_data.get('jiraurl', '') }}" required>
-                </div>
-                <div class="form-group">
-                    <label for="txtJiraEmail" class="settingLabel">Jira Email</label>
-                    <input type="text1" id="jira_email" name="jira_email" class="input-box"
-                        value="{{ project_data.get('jiraemail', '') }}" required>
-                    <label for="txtAPIKey" class="settingLabel">API Key</label>
-                    <input type="password" id="api_key" name="api_key" class="input-box" value="{{ api_key }}" required>
-                </div>
-                <div class="form-group">
-                    <label for="txtJiraQuery" class="settingLabel">Jira Query</label>
-                    <input type="text1" id="jira_query" name="jira_query" class="input-box1"
-                        value="{{ project_data.get('jiraquery', '') }}" required>
-                </div>
-            </div>
-
-            <!-- <div class="div-llmHeader">
-                <div class="form-group1">LLM Details
-                    <div class="form-group">
-                        <label for="txtLLM" class="settingLabel">LLM</label>
-                        <input type="text1" id="llm_txt" name="llm_txt" class="input-box"
-                            value="{{ project_data.get('llmtxt', '') }}" required>
-                        <label for="txtLLMKey" class="settingLabel">LLM Key</label>
-                        <input type="password" id="llm_key" name="llm_key" class="input-box" value="{{llm_key}}"
-                            required>
+            <div class="settings-body">
+                <section class="settings-section">
+                    <h3 class="settings-section-title">Test Management Tool</h3>
+                    <div class="settings-field settings-field-full">
+                        <label for="jira_url" class="settings-label">Jira URL</label>
+                        <input type="text" id="jira_url" name="jira_url" class="settings-input"
+                            value="{{ project_data.get('jiraurl', '') }}" required>
                     </div>
-                </div>
-            </div>  -->
-            <!-- Azure LLM Fields -->
-            <div class="div-llmHeader">
-                <div class="form-group1">LLM Details
-                    <div id="azureFields">
-                        <div class="form-group">
-                            <label for="azureEndpoint" class="settingLabel">Azure Endpoint</label>
-                            <input type="text1" id="azureEndpoint" name="azureEndpoint" class="input-box1"
-                                placeholder="https://your-azure-endpoint"
-                                value="{{ project_data.get('azureEndpoint', '') }}" />
+                    <div class="settings-grid settings-grid-2">
+                        <div class="settings-field">
+                            <label for="jira_email" class="settings-label">Jira Email</label>
+                            <input type="text" id="jira_email" name="jira_email" class="settings-input"
+                                value="{{ project_data.get('jiraemail', '') }}" required>
                         </div>
-                        <div class="form-group">
-                            <label for="azureVersion" class="settingLabel">Azure Version</label>
-                            <input type="text1" id="azureVersion" name="azureVersion" class="input-box"
-                                placeholder="Version" value="{{ project_data.get('azureVersion', '') }}" />
-                            <label for="azureModel" class="settingLabel">Azure Model</label>
-                            <input type="text1" id="azureModel" name="azureModel" class="input-box"
-                                placeholder="Model name" value="{{ project_data.get('azureModel', '') }}" />
+                        <div class="settings-field">
+                            <label for="api_key" class="settings-label">API Key</label>
+                            <input type="password" id="api_key" name="api_key" class="settings-input" value="{{ api_key }}" required>
                         </div>
-                        <div class="form-group">
-                            <label for="azureApiKey" class="settingLabel">Azure API Key</label>
-                            <input type="password" id="azureApiKey" name="azureApiKey" class="input-box1"
-                                placeholder="API Key" value="{{ project_data.get('azureApiKey', '') }}" />
-                        </div>
+                    </div>
+                    <div class="settings-field settings-field-full">
+                        <label for="jira_query" class="settings-label">Jira Query (JQL)</label>
+                        <input type="text" id="jira_query" name="jira_query" class="settings-input"
+                            value="{{ project_data.get('jiraquery', '') }}" required>
+                    </div>
+                </section>
 
+                <section class="settings-section">
+                    <h3 class="settings-section-title">LLM Details</h3>
+                    <div id="azureFields">
+                        <div class="settings-field settings-field-full">
+                            <label for="azureEndpoint" class="settings-label">Azure Endpoint</label>
+                            <input type="text" id="azureEndpoint" name="azureEndpoint" class="settings-input"
+                                placeholder="https://your-azure-endpoint.openai.azure.com"
+                                value="{{ project_data.get('azureEndpoint', '') }}">
+                        </div>
+                        <div class="settings-grid settings-grid-2">
+                            <div class="settings-field">
+                                <label for="azureVersion" class="settings-label">Azure Version</label>
+                                <input type="text" id="azureVersion" name="azureVersion" class="settings-input"
+                                    placeholder="2024-02-01" value="{{ project_data.get('azureVersion', '') }}">
+                            </div>
+                            <div class="settings-field">
+                                <label for="azureModel" class="settings-label">Azure Model</label>
+                                <input type="text" id="azureModel" name="azureModel" class="settings-input"
+                                    placeholder="gpt-35-turbo" value="{{ project_data.get('azureModel', '') }}">
+                            </div>
+                        </div>
+                        <div class="settings-field settings-field-full">
+                            <label for="azureApiKey" class="settings-label">Azure API Key</label>
+                            <input type="password" id="azureApiKey" name="azureApiKey" class="settings-input"
+                                placeholder="API Key" value="{{ project_data.get('azureApiKey', '') }}">
+                        </div>
                     </div>
                     <div id="openAIFields">
-
-                        <div class="form-group">
-                            <label for="openAIEndpoint" class="settingLabel">OpenAI Endpoint</label>
-                            <input type="text1" id="openAIEndpoint" name="openAIEndpoint" class="input-box"
-                                placeholder="https://your-openAI-endpoint"
-                                value="{{ project_data.get('openAIEndpoint', '') }}" />
-                            <label for="openAIModel" class="settingLabel">OpenAI Model</label>
-                            <input type="text1" id="openAIModel" name="openAIModel" class="input-box"
-                                placeholder="Model name" value="{{ project_data.get('openAIModel', '') }}" />
+                        <div class="settings-grid settings-grid-2">
+                            <div class="settings-field">
+                                <label for="openAIEndpoint" class="settings-label">OpenAI Endpoint</label>
+                                <input type="text" id="openAIEndpoint" name="openAIEndpoint" class="settings-input"
+                                    placeholder="https://api.openai.com/v1"
+                                    value="{{ project_data.get('openAIEndpoint', '') }}">
+                            </div>
+                            <div class="settings-field">
+                                <label for="openAIModel" class="settings-label">OpenAI Model</label>
+                                <input type="text" id="openAIModel" name="openAIModel" class="settings-input"
+                                    placeholder="gpt-3.5-turbo" value="{{ project_data.get('openAIModel', '') }}">
+                            </div>
                         </div>
-                        <div class="form-group">
-                            <label for="openAIApiKey" class="settingLabel">OpenAI API Key</label>
-                            <input type="password" id="openAIApiKey" name="openAIApiKey" class="input-box1"
-                                placeholder="API Key" value="{{ project_data.get('openAIApiKey', '') }}" />
+                        <div class="settings-field settings-field-full">
+                            <label for="openAIApiKey" class="settings-label">OpenAI API Key</label>
+                            <input type="password" id="openAIApiKey" name="openAIApiKey" class="settings-input"
+                                placeholder="API Key" value="{{ project_data.get('openAIApiKey', '') }}">
                         </div>
-
                     </div>
-                    <!-- Gemini LLM Fields (hidden by default) -->
                     <div id="geminiFields" style="display:none;">
-                        <div class="form-group">
-                            <label for="geminiApiKey" class="settingLabel">Gemini API Key</label>
-                            <input type="password" id="geminiApiKey" name="geminiApiKey" class="input-box"
-                                placeholder="API Key"
-                                value="{{ project_data.get('geminiApiKey') if project_data.get('geminiApiKey') is not none else '' }}" />
-                            <label for="geminiModel" class="settingLabel">Gemini Model</label>
-                            <input type="text1" id="geminiModel" name="geminiModel" class="input-box"
-                                placeholder="Model name"
-                                value="{{ project_data.get('geminiModel') if project_data.get('geminiModel') is not none else '' }}" />
+                        <div class="settings-grid settings-grid-2">
+                            <div class="settings-field">
+                                <label for="geminiApiKey" class="settings-label">Gemini API Key</label>
+                                <input type="password" id="geminiApiKey" name="geminiApiKey" class="settings-input"
+                                    placeholder="API Key"
+                                    value="{{ project_data.get('geminiApiKey') if project_data.get('geminiApiKey') is not none else '' }}">
+                            </div>
+                            <div class="settings-field">
+                                <label for="geminiModel" class="settings-label">Gemini Model</label>
+                                <input type="text" id="geminiModel" name="geminiModel" class="settings-input"
+                                    placeholder="gemini-2.0-flash"
+                                    value="{{ project_data.get('geminiModel') if project_data.get('geminiModel') is not none else '' }}">
+                            </div>
                         </div>
                     </div>
+                </section>
 
-                </div>
-            </div>
-            <div class="div-fileMgmtHeader">
-                <div class="form-group1">File Management
-                    <div class="form-group">
-                        <label for="txtGitHubToken" class="settingLabel">GitHub Access Token</label>
-                        <input type="password" id="github_token" name="github_token" class="input-box1"
+                <section class="settings-section">
+                    <h3 class="settings-section-title">File Management</h3>
+                    <div class="settings-field settings-field-full">
+                        <label for="github_token" class="settings-label">GitHub Access Token</label>
+                        <input type="password" id="github_token" name="github_token" class="settings-input"
                             value="{{ project_data.get('githubtoken', '') }}" required>
                     </div>
-                    <div class="form-group">
-                        <label for="txtRepositoryName" class="settingLabel">Repository Name</label>
-                        <input type="text1" id="repository_name" name="repository_name" class="input-box"
-                            value="{{ project_data.get('repositoryname', '') }}" required>
-                        <label for="txtOutputPath" class="settingLabel">Output Path</label>
-                        <input type="text1" id="output_path" name="output_path" class="input-box"
-                            value="{{ project_data.get('outputpath', '') }}" required>
+                    <div class="settings-grid settings-grid-2">
+                        <div class="settings-field">
+                            <label for="github_owner" class="settings-label">GitHub Owner / Organization</label>
+                            <input type="text" id="github_owner" name="github_owner" class="settings-input"
+                                value="{{ project_data.get('githubowner', '') }}" placeholder="e.g. my-org">
+                        </div>
+                        <div class="settings-field">
+                            <label for="repository_name" class="settings-label">Repository Name</label>
+                            <input type="text" id="repository_name" name="repository_name" class="settings-input"
+                                value="{{ project_data.get('repositoryname', '') }}" required>
+                        </div>
                     </div>
-                </div>
+                    <div class="settings-field settings-field-full">
+                        <label for="output_path" class="settings-label">Output Path</label>
+                        <input type="text" id="output_path" name="output_path" class="settings-input"
+                            value="{{ project_data.get('outputpath', '') }}" required>
+                        <span class="settings-hint">Used when framework integration is disabled</span>
+                    </div>
+                </section>
+
+                <section class="settings-section">
+                    <h3 class="settings-section-title">Automation Framework</h3>
+                    <div class="settings-grid settings-grid-2">
+                        <div class="settings-field">
+                            <label class="settings-checkbox">
+                                <input type="checkbox" id="framework_enabled" name="framework_enabled"
+                                    {% if project_data.get('framework', {}).get('enabled') %}checked{% endif %}>
+                                Enable framework-aware generation
+                            </label>
+                        </div>
+                        <div class="settings-field">
+                            <label class="settings-checkbox">
+                                <input type="checkbox" id="framework_reuse_steps" name="framework_reuse_steps"
+                                    {% if project_data.get('framework', {}).get('reuseExistingSteps', True) %}checked{% endif %}>
+                                Reuse existing step definitions
+                            </label>
+                        </div>
+                    </div>
+                    <div class="settings-field settings-field-full">
+                        <label for="framework_type" class="settings-label">Framework Type</label>
+                        <div class="settings-inline">
+                            <select id="framework_type" name="framework_type" class="settings-input" onchange="onFrameworkTypeChange()">
+                                {% set fw_type = project_data.get('framework', {}).get('frameworkType', 'cucumber-java-selenium') %}
+                                {% for tmpl in framework_templates %}
+                                <option value="{{ tmpl.key }}" {% if fw_type == tmpl.key %}selected{% endif %}>{{ tmpl.label }}{% if tmpl.custom %} (custom){% endif %}</option>
+                                {% endfor %}
+                            </select>
+                            <button type="button" class="settings-add-btn" title="Add framework type" onclick="openAddFrameworkTypeModal()">+</button>
+                        </div>
+                    </div>
+                    <div class="settings-field settings-field-full">
+                        <label for="framework_repo_path" class="settings-label">Framework Repo Path (local)</label>
+                        <input type="text" id="framework_repo_path" name="framework_repo_path" class="settings-input"
+                            value="{{ project_data.get('framework', {}).get('repoPath', '') }}"
+                            placeholder="/path/to/client/automation-repo"
+                            onblur="previewDiscoveredPaths()">
+                        <small id="frameworkDiscoveredInfo" class="settings-hint framework-discovered-info"></small>
+                    </div>
+                    <div class="settings-field settings-field-full">
+                        <label for="framework_custom_context" class="settings-label">Client-specific AI Instructions</label>
+                        <textarea id="framework_custom_context" name="framework_custom_context" class="settings-textarea"
+                            placeholder="e.g. Use PageFactory pattern, follow client locator naming: btn_submit, txt_email">{{ project_data.get('framework', {}).get('customContext', '') }}</textarea>
+                    </div>
+                    <small id="frameworkIndexInfo" class="settings-hint"></small>
+                    <p class="settings-hint">Paths are auto-detected from the repo when you save or generate.</p>
+                </section>
             </div>
 
-            <div class="div-buttonHeader">
-                <br>
-                <button type="save_settings" class="button" onclick="saveSettingsModal()">Save</button>
-                <!-- {% if message %}
-                        <script>alert("{{ message }}")</script>
-                    {% endif %} -->
-                <button class="button" onclick="closeSettingModal()">Close</button>
-
+            <div class="settings-actions">
+                <button type="button" class="button" onclick="saveSettingsModal()">Save</button>
+                <button type="button" class="button" onclick="closeSettingModal()">Close</button>
             </div>
-
         </div>
-
     </div>
 
+    <!-- Add Framework Type Modal -->
+    <div id="addFrameworkTypeModal" class="modal">
+        <div class="modal-content settings-modal add-framework-modal">
+            <span class="close" onclick="closeAddFrameworkTypeModal()">&times;</span>
+            <h2 class="settings-title">Add Framework Type</h2>
+            <p class="settings-hint">Define a reusable framework profile. Paths are auto-detected from your repo when you save or generate.</p>
+            <div class="settings-body">
+                <div class="settings-field settings-field-full">
+                    <label for="new_framework_label" class="settings-label">Display Name</label>
+                    <input type="text" id="new_framework_label" class="settings-input"
+                        placeholder="e.g. Cucumber + Java + RestAssured">
+                </div>
+                <div class="settings-field settings-field-full">
+                    <label for="new_framework_language" class="settings-label">Language</label>
+                    <select id="new_framework_language" class="settings-input" onchange="onNewFrameworkLanguageChange()">
+                        <option value="java">Java</option>
+                        <option value="typescript">TypeScript</option>
+                        <option value="javascript">JavaScript</option>
+                        <option value="python">Python</option>
+                        <option value="robot">Robot Framework</option>
+                    </select>
+                </div>
+                <div class="settings-grid settings-grid-2">
+                    <div class="settings-field">
+                        <label for="new_framework_feature_ext" class="settings-label">Feature Extension</label>
+                        <input type="text" id="new_framework_feature_ext" class="settings-input" value=".feature">
+                    </div>
+                    <div class="settings-field">
+                        <label for="new_framework_step_ext" class="settings-label">Step Def Extension</label>
+                        <input type="text" id="new_framework_step_ext" class="settings-input" value=".java">
+                    </div>
+                </div>
+                <div class="settings-field settings-field-full">
+                    <label for="new_framework_page_ext" class="settings-label">Page Object Extension</label>
+                    <input type="text" id="new_framework_page_ext" class="settings-input" value=".java">
+                </div>
+            </div>
+            <div class="settings-actions">
+                <button type="button" class="button btn-primary-action" onclick="saveNewFrameworkType()">Add</button>
+                <button type="button" class="button" onclick="closeAddFrameworkTypeModal()">Cancel</button>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        window.SERVER_CONTEXT_PROMPT = {{ project_data.get('contextPrompt', {}) | tojson }};
+        window.ACTIVE_PROJECT = {{ selected_project | tojson }};
+    </script>
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.2.3/dist/js/bootstrap.bundle.min.js"
         integrity="sha384-kenU1KFdBIe4zVF0s0G1M5b4hcpxyD9F7jL+jjXkk+Q2h455rYXK/7HAuoJl+0I4"
         crossorigin="anonymous"></script>
+    <script src="{{ url_for('static', filename='script.js') }}?v=20260604e"></script>
 
 </body>
 
