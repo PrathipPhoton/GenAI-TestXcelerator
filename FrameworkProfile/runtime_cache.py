@@ -18,10 +18,15 @@ class FrameworkRuntime:
         self.index = indexer.load_index()
         self.rag = indexer.get_rag_store(self.project_settings)
 
-    def build_context(self, user_story_text: str) -> str:
+    def build_context(self, user_story_text: str, story_key: str = "") -> str:
         """Build LLM context using cached index/RAG (story-specific retrieval only)."""
+        catalog = {}
+        try:
+            catalog = FrameworkIndexer(self.project_name, self.profile).get_file_catalog()
+        except Exception:
+            pass
         return self.builder.build_context_with_assets(
-            user_story_text, self.index, self.rag
+            user_story_text, self.index, self.rag, catalog=catalog, story_key=story_key
         )
 
 

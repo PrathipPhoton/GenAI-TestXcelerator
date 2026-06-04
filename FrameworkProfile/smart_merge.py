@@ -3,9 +3,16 @@
 import re
 
 from FrameworkProfile.change_parser import merge_content, resolve_target_filename
+from FrameworkProfile.java_artifacts import (
+    is_story_key_artifact_class,
+    extract_java_methods,
+    methods_only_java,
+    method_name_from_block,
+)
 from FrameworkProfile.ast_parser import _normalize_step_pattern
 
 MIN_RAG_MERGE_SCORE = 0.42
+MIN_RAG_PAGE_OBJECT_SCORE = 0.32
 JAVA_CLASS_PATTERN = re.compile(r"public\s+(?:class|interface)\s+(\w+)")
 CUCUMBER_STEP_PATTERN = re.compile(
     r"@(?:Given|When|Then|And|But)\s*\(\s*\"([^\"]+)\"\s*\)",
@@ -37,6 +44,59 @@ def _query_for_artifact(new_content: str, story_key: str, artifact_type: str) ->
         for m in SCENARIO_BLOCK_PATTERN.finditer(new_content):
             parts.append(m.group(2))
     return " ".join(parts)
+
+
+def _find_best_page_object_file(
+    story_text: str,
+    story_key: str,
+    framework_index: dict | None,
+    catalog: dict | None,
+) -> tuple[str, float]:
+    """Pick best existing page object file from index by keyword overlap."""
+    if not framework_index:
+        return "", 0.0
+
+    keywords = _story_keywords_from_text(story_text)
+    best_path = ""
+    best_score = 0.0
+
+    for po in framework_index.get("pageObjects", []):
+        rel_path = (po.get("file") or "").replace("\\", "/")
+        if not rel_path:
+            continue
+        blob = " ".join([
+            po.get("className", ""),
+            po.get("preview", ""),
+            " ".join(po.get("methods", []) or []),
+        ]).lower()
+        score = sum(1 for kw in keywords if kw in blob)
+        if score > best_score:
+            best_score = score
+            best_path = rel_path
+
+    if best_path and catalog is not None and best_path not in catalog:
+        if not _path_exists_in_index(best_path, "pageObject", framework_index):
+            return "", 0.0
+
+    return best_path, float(best_score)
+
+
+def _story_keywords_from_text(text: str) -> set[str]:
+    stop = {
+        "the", "and", "for", "with", "that", "this", "from", "will", "should",
+        "have", "been", "are", "was", "when", "then", "given", "user", "story",
+    }
+    return {w for w in re.findall(r"[a-z]{4,}", (text or "").lower()) if w not in stop}
+
+
+def _path_exists_in_index(rel_path: str, artifact_type: str, framework_index: dict) -> bool:
+    rel_path = rel_path.replace("\\", "/")
+    if artifact_type == "pageObject":
+        return any(
+            p.get("file", "").replace("\\", "/") == rel_path
+            for p in framework_index.get("pageObjects", [])
+        )
+    return False
 
 
 def _class_in_content(new_content: str) -> str | None:
@@ -79,6 +139,14 @@ def _find_file_by_class_name(
     return None
 
 
+def _default_is_story_key_path(path: str, story_key: str, artifact_type: str) -> bool:
+    if artifact_type != "pageObject" or not story_key:
+        return False
+    sk = story_key.lower().replace("-", "_")
+    normalized = (path or "").lower().replace("-", "_")
+    return sk in normalized and "page" in normalized
+
+
 def resolve_smart_target(
     artifact_type: str,
     new_content: str,
@@ -87,6 +155,7 @@ def resolve_smart_target(
     catalog: dict,
     framework_index: dict | None = None,
     rag_store=None,
+    story_text: str = "",
 ) -> tuple[str, str]:
     """
     Pick the best existing file to update, or the default new-file path.
@@ -100,41 +169,54 @@ def resolve_smart_target(
     if not profile.get("reuseExistingSteps", True):
         return default_path, "new_file"
 
-    reasons = []
-
+    query_story = (story_text or new_content or story_key).strip()
     generated_class = _class_in_content(new_content)
-    if generated_class:
+    if generated_class and not is_story_key_artifact_class(generated_class, story_key):
         by_class = _find_file_by_class_name(
             generated_class, artifact_type, catalog, framework_index
         )
         if by_class:
             return by_class, f"matched_class:{generated_class}"
 
-    story_path = resolve_target_filename(
-        artifact_type, story_key, profile, catalog or {}
-    )
-    if story_path != default_path or (catalog and story_path in catalog):
-        reasons.append("story_key_file")
+    if artifact_type == "pageObject" and framework_index:
+        po_path, po_score = _find_best_page_object_file(
+            query_story, story_key, framework_index, catalog
+        )
+        min_kw = 2 if _default_is_story_key_path(default_path, story_key, artifact_type) else 1
+        if po_path and po_score >= min_kw:
+            return po_path, f"index_page_object:score={po_score}"
 
+    min_rag = MIN_RAG_PAGE_OBJECT_SCORE if artifact_type == "pageObject" else MIN_RAG_MERGE_SCORE
     if rag_store and getattr(rag_store, "chunk_count", 0) > 0:
-        query = _query_for_artifact(new_content, story_key, artifact_type)
-        hits = rag_store.search(query, top_k=6, min_score=0.05)
+        query = _query_for_artifact(query_story, story_key, artifact_type)
+        hits = rag_store.search(query, top_k=8, min_score=0.05)
         allowed = _artifact_rag_types(artifact_type)
         for hit in hits:
             if hit.get("type") not in allowed:
                 continue
             score = hit.get("score", 0)
-            if score < MIN_RAG_MERGE_SCORE:
+            if score < min_rag:
                 continue
             rel_file = (hit.get("file") or "").replace("\\", "/")
             if not rel_file:
                 continue
             if catalog and rel_file not in catalog:
-                continue
+                if not _path_exists_in_index(rel_file, artifact_type, framework_index or {}):
+                    continue
             return rel_file, f"rag:{hit.get('type')}:score={score}"
 
+    story_path = default_path
     if story_path in (catalog or {}):
-        return story_path, "story_key_existing"
+        if not _default_is_story_key_path(story_path, story_key, artifact_type):
+            return story_path, "story_key_existing"
+
+    if _default_is_story_key_path(default_path, story_key, artifact_type):
+        if artifact_type == "pageObject" and framework_index:
+            po_path, po_score = _find_best_page_object_file(
+                query_story, story_key, framework_index, catalog
+            )
+            if po_path and po_score >= 1:
+                return po_path, f"index_page_object_fallback:score={po_score}"
 
     return default_path, "new_file"
 
@@ -176,12 +258,7 @@ def _merge_feature_smart(existing: str, new_content: str) -> str:
         title = title_match.group(2).strip().lower() if title_match else ""
         if title and title in existing_titles:
             continue
-        step_sig = " ".join(
-            ln.strip().lower()
-            for ln in block.splitlines()
-            if re.match(r"^\s*(Given|When|Then|And|But)\s+", ln, re.I)
-        )
-        if step_sig and step_sig in existing_lower:
+        if block.strip().lower() in existing_lower:
             continue
         blocks_to_add.append(block)
         if title:
@@ -200,16 +277,10 @@ def _merge_feature_smart(existing: str, new_content: str) -> str:
 
 
 def _existing_step_patterns(existing: str, framework_index: dict | None) -> set[str]:
+    """Step patterns already in this file (merge dedupe is per-file, not whole framework)."""
     patterns = set()
     for m in CUCUMBER_STEP_PATTERN.finditer(existing):
         patterns.add(_normalize_step_pattern(m.group(1)))
-
-    if framework_index:
-        for step in framework_index.get("astRegistry", {}).get("steps", []):
-            pat = step.get("pattern") or step.get("normalizedPattern", "")
-            if pat:
-                patterns.add(_normalize_step_pattern(pat))
-
     return patterns
 
 
@@ -240,11 +311,9 @@ def _merge_java_smart(
             else:
                 merged = imp.strip() + "\n" + merged
 
-    method_blocks = re.findall(
-        r"((?:@\w+\([^)]*\)\s*)*(?:public|private|protected)\s+[\w<>\[\],\s]+\s+\w+\s*\([^)]*\)\s*(?:throws\s+[\w,\s]+)?\s*\{[^}]*\})",
-        new_content,
-        re.DOTALL,
-    )
+    merge_source = _strip_merge_comments(new_content)
+    method_blocks = extract_java_methods(merge_source)
+    methods_added = 0
     if not method_blocks and artifact_type in ("stepDef", "pageObject"):
         class_match = JAVA_CLASS_PATTERN.search(new_content)
         if class_match and class_match.group(1) in existing:
@@ -259,12 +328,13 @@ def _merge_java_smart(
                 continue
             existing_patterns.add(norm)
 
-        sig_match = re.search(
-            r"(?:public|private|protected)\s+[\w<>\[\],\s]+\s+(\w+)\s*\(",
-            method,
-        )
-        method_name = sig_match.group(1) if sig_match else None
+        method_name = method_name_from_block(method)
         if method_name and method_name in existing_methods:
+            continue
+        if method_name and re.search(
+            rf"(?:public|private|protected)\s+[\w<>\[\],\s,?]+\s+{re.escape(method_name)}\s*\(",
+            merged,
+        ):
             continue
         if method_name:
             existing_methods.add(method_name)
@@ -276,6 +346,7 @@ def _merge_java_smart(
             merged = merged.rstrip()[:-1].rstrip() + "\n\n" + method + "\n}\n"
         else:
             merged = merged.rstrip() + "\n\n" + method + "\n"
+        methods_added += 1
 
     new_class = _class_in_content(new_content)
     existing_class = _class_in_content(existing)
@@ -290,4 +361,36 @@ def _merge_java_smart(
     if not method_blocks and new_content.strip() not in merged:
         return merge_content(existing, new_content, artifact_type)
 
+    snippet = _strip_merge_comments(new_content).strip()
+    if (
+        methods_added == 0
+        and snippet
+        and snippet not in merged
+        and not JAVA_CLASS_PATTERN.search(snippet)
+        and not METHOD_SIG_START.search(snippet)
+    ):
+        if merged.rstrip().endswith("}"):
+            merged = merged.rstrip()[:-1].rstrip() + "\n\n" + snippet + "\n}\n"
+        elif snippet not in merged:
+            merged = merged.rstrip() + "\n\n" + snippet + "\n"
+
     return merged
+
+
+def _strip_merge_comments(java_content: str) -> str:
+    """Remove planner/normalize comments so they are not merged as code."""
+    lines = []
+    for line in (java_content or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("// Append to existing class:"):
+            continue
+        if stripped.startswith("// Methods for ") and "append to target" in stripped.lower():
+            continue
+        lines.append(line)
+    return "\n".join(lines)
+
+
+METHOD_SIG_START = re.compile(
+    r"(?:public|private|protected)\s+[\w<>\[\],\s,?]+\s+\w+\s*\(",
+    re.MULTILINE,
+)

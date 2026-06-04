@@ -1,13 +1,18 @@
 """Plan create/update actions for generated automation artifacts against a local repo."""
 
 import os
+import re
 
 from FrameworkProfile.change_parser import (
     parse_generated_content,
     extract_story_key,
     make_diff,
     content_hash,
+    read_framework_file_content,
+    framework_file_exists,
+    merge_content,
 )
+from FrameworkProfile.java_artifacts import normalize_java_artifact
 from FrameworkProfile.smart_merge import resolve_smart_target, merge_content_smart
 
 
@@ -44,11 +49,17 @@ class ChangePlanner:
         changes = []
         summary = {"create": 0, "update": 0, "unchanged": 0}
 
+        parsed_summary = {
+            k: bool((parsed.get(k) or "").strip())
+            for k in ("feature", "stepDef", "pageObject")
+        }
+
         for artifact_key, artifact_type in self.ARTIFACT_TYPES:
             new_content = parsed.get(artifact_key, "").strip()
             if not new_content:
                 continue
 
+            generated_raw = new_content
             rel_path, merge_reason = resolve_smart_target(
                 artifact_type,
                 new_content,
@@ -57,14 +68,41 @@ class ChangePlanner:
                 self.file_catalog,
                 self.framework_index,
                 self.rag_store,
+                story_text=story_hint or generated_content,
             )
             abs_path = os.path.join(self.repo_path, rel_path)
             existing = self._read_existing(rel_path)
+            file_exists = framework_file_exists(
+                self.repo_path, self.file_catalog, rel_path
+            )
 
-            if existing:
+            if artifact_type in ("stepDef", "pageObject"):
+                target_class = None
+                if existing:
+                    class_match = re.search(r"public\s+class\s+(\w+)", existing)
+                    target_class = class_match.group(1) if class_match else None
+                new_content = normalize_java_artifact(
+                    new_content,
+                    artifact_type,
+                    story_key,
+                    rel_path,
+                    existing,
+                    target_class_name=target_class,
+                )
+
+            if file_exists or existing:
                 merged = merge_content_smart(
                     existing, new_content, artifact_type, self.framework_index
                 )
+                if (
+                    merged == existing
+                    and generated_raw.strip()
+                    and artifact_type == "feature"
+                ):
+                    fallback = merge_content(existing, generated_raw, artifact_type)
+                    if fallback != existing:
+                        merged = fallback
+                        merge_reason = f"{merge_reason}+fallback_merge"
                 action = "update" if merged != existing else "unchanged"
             else:
                 merged = new_content
@@ -74,6 +112,22 @@ class ChangePlanner:
 
             if action == "unchanged":
                 summary["unchanged"] += 1
+                changes.append({
+                    "path": rel_path.replace("\\", "/"),
+                    "absolutePath": abs_path,
+                    "artifactType": artifact_type,
+                    "action": action,
+                    "storyKey": story_key,
+                    "mergeReason": f"{merge_reason} (already in file)",
+                    "existingContent": existing,
+                    "newContent": merged,
+                    "generatedContent": generated_raw,
+                    "diff": make_diff(existing, generated_raw, rel_path),
+                    "linesAdded": 0,
+                    "linesRemoved": 0,
+                    "contentHash": content_hash(merged),
+                    "skipApply": True,
+                })
                 continue
 
             summary[action] += 1
@@ -86,7 +140,7 @@ class ChangePlanner:
                 "mergeReason": merge_reason,
                 "existingContent": existing,
                 "newContent": merged,
-                "generatedContent": new_content,
+                "generatedContent": generated_raw,
                 "diff": make_diff(existing, merged, rel_path),
                 "linesAdded": self._count_added_lines(existing, merged),
                 "linesRemoved": self._count_removed_lines(existing, merged),
@@ -98,22 +152,14 @@ class ChangePlanner:
             "changes": changes,
             "summary": summary,
             "totalFiles": len(changes),
+            "parsedArtifacts": parsed_summary,
         }
 
     def _read_existing(self, rel_path: str) -> str:
-        """Read existing file content from catalog or filesystem."""
-        rel_path = rel_path.replace("\\", "/")
-        if rel_path in self.file_catalog:
-            return self.file_catalog[rel_path].get("content", "")
-
-        abs_path = os.path.join(self.repo_path, rel_path)
-        if os.path.isfile(abs_path):
-            try:
-                with open(abs_path, "r", encoding="utf-8", errors="ignore") as f:
-                    return f.read()
-            except OSError:
-                pass
-        return ""
+        """Read existing file content from catalog (if stored) or framework repo on disk."""
+        return read_framework_file_content(
+            self.repo_path, self.file_catalog, rel_path
+        )
 
     @staticmethod
     def _count_added_lines(old: str, new: str) -> int:

@@ -1579,7 +1579,9 @@ function renderDiffHtml(diffText) {
 /** Returns framework file changes that are not rejected in the review UI. */
 function getAcceptedChanges() {
     if (!pendingFrameworkChanges?.changes?.length) return [];
-    return pendingFrameworkChanges.changes.filter((c) => c.reviewStatus !== "rejected");
+    return pendingFrameworkChanges.changes.filter(
+        (c) => c.reviewStatus !== "rejected" && c.action !== "unchanged" && !c.skipApply
+    );
 }
 
 /** Updates accept/reject counts and enables apply/PR buttons in the review modal. */
@@ -1633,9 +1635,19 @@ function renderChangesPreview(plan) {
     const listEl = document.getElementById("changesFileList");
     const s = plan.summary || {};
 
-    summaryEl.textContent = plan.totalFiles
+    const pa = plan.parsedArtifacts || {};
+    const parsedNote = [pa.feature && "feature", pa.stepDef && "steps", pa.pageObject && "page object"]
+        .filter(Boolean).join(", ");
+    let summaryText = plan.totalFiles
         ? `Story ${plan.storyKey}: ${s.create || 0} new file(s), ${s.update || 0} update(s)`
         : "No file changes detected. Enable Code checkbox and sync framework first.";
+    if (s.unchanged) {
+        summaryText += `, ${s.unchanged} unchanged (review only)`;
+    }
+    if (parsedNote && !plan.totalFiles) {
+        summaryText += ` — parsed: ${parsedNote}`;
+    }
+    summaryEl.textContent = summaryText;
 
     listEl.innerHTML = "";
     (plan.changes || []).forEach((change, idx) => {
@@ -1652,8 +1664,12 @@ function renderChangesPreview(plan) {
 
         const headerMain = document.createElement("div");
         headerMain.className = "change-file-header-main";
+        const artifactLabel = (change.artifactType || "")
+            .replace("stepDef", "step def")
+            .replace("pageObject", "page object");
         headerMain.innerHTML = `
             <span class="change-action-badge ${change.action}">${change.action}</span>
+            ${artifactLabel ? `<span class="change-artifact-type">${escapeHtml(artifactLabel)}</span>` : ""}
             <span class="change-file-path">${escapeHtml(change.path)}</span>
             ${change.mergeReason ? `<span class="change-merge-reason" title="${escapeHtml(change.mergeReason)}">↳ ${escapeHtml(change.mergeReason)}</span>` : ""}
             <span class="change-file-stats">
@@ -1670,13 +1686,16 @@ function renderChangesPreview(plan) {
         const actions = document.createElement("div");
         actions.className = "change-file-actions";
 
+        const isUnchanged = change.action === "unchanged" || change.skipApply;
         const acceptBtn = document.createElement("button");
         acceptBtn.type = "button";
         acceptBtn.className = `change-btn accept${status === "accepted" ? " active" : ""}`;
         acceptBtn.textContent = "Accept";
+        acceptBtn.disabled = isUnchanged;
+        acceptBtn.title = isUnchanged ? "No file change to apply — review generated output only" : "";
         acceptBtn.onclick = (e) => {
             e.stopPropagation();
-            setChangeStatus(idx, "accepted");
+            if (!isUnchanged) setChangeStatus(idx, "accepted");
         };
 
         const rejectBtn = document.createElement("button");

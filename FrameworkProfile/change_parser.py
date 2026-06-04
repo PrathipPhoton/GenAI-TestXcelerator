@@ -9,6 +9,10 @@ from FrameworkProfile.templates import get_template
 
 
 SECTION_BREAK = re.compile(r'\*{4,}\s*Section Break\s*\*{4,}', re.IGNORECASE)
+SECTION_HEADER_SPLIT = re.compile(
+    r'(?=^\s*\*\*Feature File\*\*:?|^\s*\*\*Step Definition Code\*\*:?|^\s*\*\*Page Object Code\*\*:?)',
+    re.MULTILINE | re.IGNORECASE,
+)
 FEATURE_HEADER = re.compile(r'\*\*Feature File\*\*:?', re.IGNORECASE)
 STEPDEF_HEADER = re.compile(r'\*\*Step Definition Code\*\*:?', re.IGNORECASE)
 PAGEOBJECT_HEADER = re.compile(r'\*\*Page Object Code\*\*:?', re.IGNORECASE)
@@ -30,6 +34,47 @@ JAVA_PAGE_OBJECT_HINT = re.compile(
     r'PageFactory|WebElement|WebDriver|\bBy\.|@FindBy|Locator|locator',
     re.IGNORECASE,
 )
+
+
+def read_framework_file_content(
+    repo_path: str,
+    catalog: dict | None,
+    rel_path: str,
+) -> str:
+    """Read file body from catalog content or disk (catalog entries often omit content)."""
+    rel_path = (rel_path or "").replace("\\", "/")
+    if not rel_path:
+        return ""
+
+    entry = (catalog or {}).get(rel_path)
+    if entry and entry.get("content"):
+        return entry["content"]
+
+    if repo_path:
+        abs_path = os.path.join(repo_path, rel_path)
+        if os.path.isfile(abs_path):
+            try:
+                with open(abs_path, "r", encoding="utf-8", errors="ignore") as f:
+                    return f.read()
+            except OSError:
+                pass
+    return ""
+
+
+def framework_file_exists(
+    repo_path: str,
+    catalog: dict | None,
+    rel_path: str,
+) -> bool:
+    """True if path is indexed or present on disk under the framework repo."""
+    rel_path = (rel_path or "").replace("\\", "/")
+    if not rel_path:
+        return False
+    if rel_path in (catalog or {}):
+        return True
+    if repo_path:
+        return os.path.isfile(os.path.join(repo_path, rel_path))
+    return False
 
 
 def extract_story_key(text: str, fallback: str = "STORY") -> str:
@@ -164,12 +209,22 @@ def _sanitize_parsed_artifacts(result: dict) -> dict:
     return result
 
 
+def _split_generation_sections(content: str) -> list[str]:
+    """Split LLM output by section break markers or **Feature File** / **Step** / **Page** headers."""
+    parts = [p.strip() for p in SECTION_BREAK.split(content) if p.strip()]
+    if len(parts) <= 1:
+        header_parts = [p.strip() for p in SECTION_HEADER_SPLIT.split(content) if p.strip()]
+        if len(header_parts) > 1:
+            return header_parts
+    return parts if parts else ([content.strip()] if content.strip() else [])
+
+
 def parse_generated_content(content: str) -> dict:
     """Parse LLM output into feature, stepDef, and pageObject blocks."""
     if not content:
         return {"feature": "", "stepDef": "", "pageObject": ""}
 
-    parts = SECTION_BREAK.split(content)
+    parts = _split_generation_sections(content)
     result = {"feature": "", "stepDef": "", "pageObject": ""}
 
     for part in parts:
@@ -290,17 +345,28 @@ def merge_content(existing: str, new_content: str, artifact_type: str) -> str:
 
 def _merge_feature(existing: str, new_content: str) -> str:
     """Append new scenarios to an existing feature file without duplicates."""
-    existing_scenarios = set(
-        m.group(0).strip()
-        for m in re.finditer(r'^\s*Scenario(?: Outline)?:.+$', new_content, re.MULTILINE | re.IGNORECASE)
-    )
+    existing_titles = {
+        (m.group(1) or "").strip().lower()
+        for m in re.finditer(
+            r'^\s*Scenario(?: Outline)?:\s*(.+)$',
+            existing,
+            re.MULTILINE | re.IGNORECASE,
+        )
+    }
     lines_to_add = []
-    for match in re.finditer(r'^\s*Scenario(?: Outline)?:.+?(?=^\s*Scenario|\Z)', new_content, re.MULTILINE | re.DOTALL | re.IGNORECASE):
+    for match in re.finditer(
+        r'^\s*(?:Scenario(?: Outline)?|Background):.+?(?=^\s*(?:Scenario|Background):|\Z)',
+        new_content,
+        re.MULTILINE | re.DOTALL | re.IGNORECASE,
+    ):
         block = match.group(0).strip()
         title = re.match(r'^\s*Scenario(?: Outline)?:\s*(.+)$', block, re.MULTILINE | re.IGNORECASE)
-        title_text = title.group(1).strip() if title else block[:80]
-        if title_text.lower() not in existing.lower():
-            lines_to_add.append("\n\n" + block)
+        title_text = title.group(1).strip().lower() if title else ""
+        if title_text and title_text in existing_titles:
+            continue
+        if block.strip().lower() in existing.lower():
+            continue
+        lines_to_add.append("\n\n" + block)
 
     if not lines_to_add:
         return existing
@@ -309,26 +375,32 @@ def _merge_feature(existing: str, new_content: str) -> str:
 
 def _merge_java(existing: str, new_content: str) -> str:
     """Append new methods to an existing Java step def or page object file."""
-    new_methods = re.findall(
-        r'((?:@\w+\([^)]*\)\s*)*(?:public|private|protected)\s+[\w<>\[\],\s]+\s+\w+\s*\([^)]*\)\s*(?:throws\s+[\w,\s]+)?\s*\{[^}]*\})',
-        new_content,
-        re.DOTALL,
-    )
-    if not new_methods:
-        new_methods = [new_content]
+    from FrameworkProfile.java_artifacts import extract_java_methods, method_name_from_block
+
+    new_methods = extract_java_methods(new_content)
 
     merged = existing.rstrip()
     for method in new_methods:
         method = method.strip()
-        sig_match = re.search(r'(public|private|protected)\s+[\w<>\[\],\s]+\s+(\w+)\s*\(', method)
-        method_name = sig_match.group(2) if sig_match else None
-        if method_name and re.search(rf'\b{re.escape(method_name)}\s*\(', existing):
+        method_name = method_name_from_block(method)
+        if method_name and re.search(
+            rf"(?:public|private|protected)\s+[\w<>\[\],\s,?]+\s+{re.escape(method_name)}\s*\(",
+            existing,
+        ):
             continue
         if method not in existing:
             if merged.endswith("}"):
                 merged = merged[:-1].rstrip() + "\n\n" + method + "\n}\n"
             else:
                 merged += "\n\n" + method
+
+    if not new_methods:
+        snippet = (new_content or "").strip()
+        if snippet and snippet not in merged and not snippet.startswith("package "):
+            if merged.rstrip().endswith("}"):
+                merged = merged.rstrip()[:-1].rstrip() + "\n\n" + snippet + "\n}\n"
+            else:
+                merged = merged.rstrip() + "\n\n" + snippet + "\n"
 
     return merged
 

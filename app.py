@@ -136,7 +136,7 @@ def ensure_framework_indexed(project_name: str) -> dict:
     return profile
 
 
-def build_framework_context(project_name: str, user_story_text: str) -> str:
+def build_framework_context(project_name: str, user_story_text: str, story_key: str = "") -> str:
     """Build LLM context string from indexed framework artifacts (uses cached index/RAG)."""
     try:
         settings = load_project_settings(project_name)
@@ -144,7 +144,16 @@ def build_framework_context(project_name: str, user_story_text: str) -> str:
         if not profile.get("enabled"):
             return ""
         runtime = get_framework_runtime(project_name, profile, settings)
-        return runtime.build_context(user_story_text)
+        if not runtime.index:
+            return (
+                "WARNING: Framework is enabled but not indexed. "
+                "Go to Settings → Sync Framework, then regenerate so existing "
+                "features/step defs/page objects can be reused.\n"
+            )
+        if not story_key:
+            match = re.search(r"([A-Z][A-Z0-9]+-\d+)", user_story_text or "")
+            story_key = match.group(1).upper() if match else ""
+        return runtime.build_context(user_story_text, story_key=story_key)
     except Exception:
         return ""
 
@@ -180,10 +189,46 @@ def _automation_stack_hint(framework_profile: dict | None) -> str:
 def _build_human_instructions(scenario: bool, code: bool, saved_instructions: str, framework_profile: dict | None) -> str:
     """Build LLM human-message instructions from output options."""
     parts = []
+    profile = framework_profile or {}
+    reuse = profile.get("reuseExistingSteps", True) and profile.get("enabled")
 
     if code:
         stack = _automation_stack_hint(framework_profile)
-        parts.append(f"""
+        if reuse:
+            parts.append(f"""
+Generate test automation for the user story using {stack}.
+
+READ framework_context FIRST. It contains a MANDATORY REUSE CHECK with:
+- Target file paths (feature, step defs, page object) you must update
+- Existing @Given/@When/@Then steps you must reference in Gherkin WITHOUT re-implementing in Java
+- Snippets of current file content to extend
+
+You MUST output these three sections with EXACT headers:
+
+1. **Feature File**:
+   - Write Gherkin only (no Java)
+   - Use step text that matches EXISTING CUCUMBER STEPS from framework_context when applicable
+   - Append only NEW scenarios; do not duplicate scenarios already in the target feature file
+
+2. **Step Definition Code**:
+   - Output ONLY new Java methods for Gherkin steps that are NOT in the AST/registry list
+   - Use the TARGET step definition file and class from framework_context
+   - If every step already exists, output: // All steps reuse existing step definitions — no new methods required
+   - Do NOT recreate methods whose @Given/@When/@Then patterns already exist
+
+3. **Page Object Code**:
+   - Add ONLY new methods to the TARGET page object class from framework_context
+   - Do NOT create a duplicate class if the page object file already exists
+   - Reuse existing locators/methods where applicable
+
+RULES:
+- Separate each section with: ************Section Break*****************
+- Do NOT skip Step Definition or Page Object sections (use comment-only if nothing new needed)
+- Do NOT add commentary outside the three sections
+- NEVER refuse — generate best-effort output from the user story and framework_context
+""")
+        else:
+            parts.append(f"""
 Generate complete test automation artifacts for the user story using {stack}.
 
 You MUST output these three sections with EXACT headers:
@@ -200,7 +245,6 @@ You MUST output these three sections with EXACT headers:
 3. **Page Object Code**:
    - Write FULL executable page object / page class code used by the step definitions
    - Include locators, action methods, and wait/sync logic where needed
-   - Reuse or extend existing classes from framework_context when similar pages exist
 
 RULES:
 - Separate each section with: ************Section Break*****************
@@ -556,7 +600,8 @@ def _generate_story_from_text(
     scenario, code, context, prompt, llm=None,
 ) -> str:
     """Run LLM generation for story text already loaded in the UI."""
-    framework_context = build_framework_context(project_name, story_text)
+    story_key = _extract_jira_key(story_text)
+    framework_context = build_framework_context(project_name, story_text, story_key=story_key)
     sys_content, human_content = validate_CheckBox(
         scenario, code, story_text, context, prompt,
         framework_context, framework_profile=profile,
@@ -604,7 +649,6 @@ def _generate_story_from_label(
     )
     block = f"\n=== {story_key}: {summary} ===\n{cleaned}\n------------------End---------------------\n"
     return block, story_key, summary
-
 
 @app.route('/single_scenarios', methods=['POST'])
 def generate_scenarios():
@@ -1179,6 +1223,22 @@ def framework_retrieval_summary():
         profile = load_framework_profile(settings)
         builder = FrameworkContextBuilder(project_name, profile, settings)
         summary = builder.get_retrieval_summary(story_text)
+        if profile.get("enabled"):
+            indexer = FrameworkIndexer(project_name, profile)
+            index = indexer.load_index()
+            rag = indexer.get_rag_store(settings)
+            catalog = indexer.get_file_catalog()
+            story_key = ""
+            match = re.search(r"([A-Z][A-Z0-9]+-\d+)", story_text)
+            if match:
+                story_key = match.group(1).upper()
+            from FrameworkProfile.reuse_analyzer import build_reuse_plan
+            plan = build_reuse_plan(story_text, story_key, profile, index, rag, catalog)
+            summary["reuseTargets"] = plan.get("targets", {})
+            summary["existingStepsToReuse"] = len(plan.get("existingSteps", []))
+            summary["targetFiles"] = [
+                t.get("path") for t in plan.get("targets", {}).values() if t.get("path")
+            ]
         return jsonify(summary)
     except Exception as e:
         return jsonify({"error": str(e)}), 500

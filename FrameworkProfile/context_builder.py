@@ -6,6 +6,7 @@ from FrameworkProfile.indexer import FrameworkIndexer
 from FrameworkProfile.templates import get_template
 from FrameworkProfile.ast_parser import match_steps_to_story
 from FrameworkProfile.rag_store import RAGStore
+from FrameworkProfile.reuse_analyzer import build_reuse_plan, format_reuse_plan_for_llm
 
 
 class FrameworkContextBuilder:
@@ -39,7 +40,8 @@ class FrameworkContextBuilder:
         return self.build_context_with_assets(user_story_text, index, rag)
 
     def build_context_with_assets(
-        self, user_story_text: str, index: dict | None, rag: RAGStore | None
+        self, user_story_text: str, index: dict | None, rag: RAGStore | None,
+        catalog: dict | None = None, story_key: str = "",
     ) -> str:
         """Build context using pre-loaded index/RAG (safe for parallel story generation)."""
         if not self.profile.get("enabled"):
@@ -51,6 +53,19 @@ class FrameworkContextBuilder:
             sections.append(f"Client-specific instructions:\n{self.profile['customContext']}")
 
         if index and self.profile.get("reuseExistingSteps", True):
+            reuse_plan = build_reuse_plan(
+                user_story_text,
+                story_key or _extract_story_key_from_text(user_story_text),
+                self.profile,
+                index,
+                rag,
+                catalog,
+                repo_path=self.profile.get("repoPath", ""),
+            )
+            reuse_section = format_reuse_plan_for_llm(reuse_plan)
+            if reuse_section:
+                sections.append(reuse_section)
+
             rag_section = self._build_rag_section_cached(user_story_text, rag)
             if rag_section:
                 sections.append(rag_section)
@@ -200,11 +215,12 @@ class FrameworkContextBuilder:
         ]
         if reuse:
             rules.extend([
-                "3. REUSE steps listed in AST STEP REGISTRY — reference existing methods, do NOT redefine them.",
-                "4. Prioritize artifacts from RAG RETRIEVAL section — extend those files before creating new ones.",
-                "5. Only CREATE new step definitions for Gherkin steps with no AST/RAG match.",
-                "6. EXTEND existing page object classes with new methods instead of creating duplicate classes.",
-                "7. APPEND new scenarios to existing feature files when the feature/module already exists.",
+                "3. The MANDATORY REUSE CHECK section is authoritative — follow target file paths exactly.",
+                "4. REUSE steps in AST/registry in Gherkin; do NOT generate duplicate Java step methods.",
+                "5. Only CREATE new step definitions for Gherkin steps with no registry match.",
+                "6. EXTEND existing page object classes — add methods only; never create {storyKey}_page_objects classes.",
+                "   Page Object section = new methods for the TARGET class from REUSE CHECK (no new public class wrapper).",
+                "7. APPEND new scenarios to the target feature file — no duplicate scenario titles.",
             ])
         else:
             rules.append("3. Generate self-contained new test artifacts for this user story.")
@@ -294,3 +310,8 @@ class FrameworkContextBuilder:
         """Count keyword matches in an indexed artifact preview."""
         text_lower = text.lower()
         return sum(1 for kw in keywords if kw in text_lower)
+
+
+def _extract_story_key_from_text(text: str) -> str:
+    match = re.search(r"([A-Z][A-Z0-9]+-\d+)", text or "")
+    return match.group(1).upper() if match else "STORY"

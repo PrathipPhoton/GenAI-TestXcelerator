@@ -22,6 +22,8 @@ class ChangeApplier:
         errors = []
 
         for change in changes:
+            if change.get("skipApply"):
+                continue
             rel_path = change.get("path", "").replace("\\", "/")
             content = change.get("newContent", "")
             abs_path = os.path.join(self.repo_path, rel_path)
