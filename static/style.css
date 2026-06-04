@@ -450,6 +450,255 @@ textarea.panel-content {
     background: #252528;
 }
 
+/* Framework Assistant — floating bottom-right widget */
+.framework-chat-widget {
+    position: fixed;
+    bottom: 24px;
+    right: 24px;
+    z-index: 10050;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 12px;
+    pointer-events: none;
+}
+
+.framework-chat-widget > * {
+    pointer-events: auto;
+}
+
+.framework-chat-fab {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 12px 18px;
+    background: #ECBB68;
+    color: #1a1a1a;
+    border: none;
+    border-radius: 999px;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.45);
+    transition: transform 0.15s, box-shadow 0.15s, background 0.15s;
+}
+
+.framework-chat-fab:hover {
+    background: #f5c878;
+    transform: translateY(-2px);
+    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5);
+}
+
+.framework-chat-fab i {
+    font-size: 18px;
+}
+
+.framework-chat-panel {
+    width: min(400px, calc(100vw - 48px));
+    max-height: min(560px, calc(100vh - 120px));
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    background: #2a2a2e;
+    border: 1px solid #444;
+    border-radius: 12px;
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.55);
+    padding: 14px;
+    animation: framework-chat-slide-up 0.2s ease-out;
+}
+
+@keyframes framework-chat-slide-up {
+    from {
+        opacity: 0;
+        transform: translateY(12px);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}
+
+.framework-chat-panel[hidden] {
+    display: none !important;
+}
+
+.framework-chat-panel-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 8px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid #3d3d42;
+}
+
+.framework-chat-panel-title {
+    color: #ECBB68;
+    font-size: 15px;
+}
+
+.framework-chat-panel-sub {
+    color: #888;
+    font-size: 11px;
+    margin: 4px 0 0;
+}
+
+.framework-chat-close {
+    background: transparent;
+    border: none;
+    color: #aaa;
+    cursor: pointer;
+    padding: 4px;
+    line-height: 1;
+    border-radius: 4px;
+}
+
+.framework-chat-close:hover {
+    color: #fff;
+    background: #3d3d42;
+}
+
+.framework-chat-messages {
+    flex: 1;
+    min-height: 200px;
+    max-height: 340px;
+    overflow-y: auto;
+    background: #1a1a1c;
+    border: 1px solid #3d3d42;
+    border-radius: 8px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.framework-chat-welcome p {
+    color: #888;
+    font-size: 12px;
+    margin: 0 0 8px;
+}
+
+.framework-chat-suggestions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.framework-chat-chip {
+    background: #2a2a2e;
+    color: #ECBB68;
+    border: 1px solid #444;
+    border-radius: 16px;
+    padding: 6px 12px;
+    font-size: 12px;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+}
+
+.framework-chat-chip:hover {
+    background: #333;
+    border-color: #ECBB68;
+}
+
+.framework-chat-bubble {
+    max-width: 92%;
+    padding: 10px 14px;
+    border-radius: 10px;
+    font-size: 13px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.framework-chat-bubble.user {
+    align-self: flex-end;
+    background: #3d3520;
+    color: #f5e6c8;
+    border: 1px solid #5a4a28;
+}
+
+.framework-chat-bubble.assistant {
+    align-self: flex-start;
+    background: #252528;
+    color: #e0e0e0;
+    border: 1px solid #444;
+}
+
+.framework-chat-bubble.error {
+    align-self: flex-start;
+    background: #3a2020;
+    color: #ffb4b4;
+    border: 1px solid #6a3030;
+}
+
+.framework-chat-sources {
+    margin-top: 8px;
+    font-size: 11px;
+    color: #888;
+}
+
+.framework-chat-sources ul {
+    margin: 4px 0 0;
+    padding-left: 18px;
+}
+
+.framework-chat-typing {
+    align-self: flex-start;
+    color: #888;
+    font-size: 12px;
+    font-style: italic;
+}
+
+.framework-chat-input-row {
+    display: flex;
+    gap: 10px;
+    align-items: flex-end;
+}
+
+.framework-chat-input {
+    flex: 1;
+    min-height: 44px;
+    max-height: 120px;
+    resize: vertical;
+    background: #1e1e1e;
+    color: #eee;
+    border: 1px solid #444;
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-size: 13px;
+    font-family: var(--font-primary);
+}
+
+.framework-chat-input:focus {
+    outline: none;
+    border-color: #ECBB68;
+}
+
+.framework-chat-send {
+    flex-shrink: 0;
+    white-space: nowrap;
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0 12px !important;
+}
+
+@media (max-width: 480px) {
+    .framework-chat-widget {
+        bottom: 16px;
+        right: 16px;
+        left: 16px;
+        align-items: stretch;
+    }
+
+    .framework-chat-fab {
+        justify-content: center;
+        width: 100%;
+    }
+
+    .framework-chat-panel {
+        width: 100%;
+    }
+}
+
 /* Impact Analysis page */
 .impact-form {
     display: flex;
@@ -482,6 +731,151 @@ textarea.panel-content {
 
 .impact-actions {
     margin-top: 8px;
+}
+
+.coverage-page-card {
+    max-width: 100%;
+}
+
+.coverage-summary-panel {
+    margin: 14px 0;
+}
+
+.coverage-stat-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+    gap: 10px;
+}
+
+.coverage-stat-card {
+    background: #1e293b;
+    border: 1px solid #3d4f6f;
+    border-radius: 8px;
+    padding: 12px 14px;
+    text-align: center;
+}
+
+.coverage-stat-card.warn {
+    border-color: #b45309;
+    background: #2a2218;
+}
+
+.coverage-stat-value {
+    display: block;
+    font-size: 20px;
+    font-weight: 700;
+    color: #f1f5f9;
+}
+
+.coverage-stat-label {
+    display: block;
+    font-size: 11px;
+    color: #94a3b8;
+    margin-top: 4px;
+}
+
+.coverage-section-title {
+    font-size: 14px;
+    color: #e2e8f0;
+    margin: 18px 0 8px;
+}
+
+.coverage-gap-title {
+    color: #fbbf24;
+}
+
+.coverage-table-scroll {
+    overflow-x: auto;
+    border: 1px solid #444;
+    border-radius: 8px;
+    margin-bottom: 8px;
+}
+
+.coverage-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+}
+
+.coverage-table th,
+.coverage-table td {
+    padding: 10px 12px;
+    text-align: left;
+    border-bottom: 1px solid #3a3a3d;
+    vertical-align: top;
+}
+
+.coverage-table th {
+    background: #1a2332;
+    color: #94a3b8;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.coverage-table tbody tr:hover {
+    background: #333;
+}
+
+.coverage-story-title {
+    font-size: 12px;
+    color: #94a3b8;
+}
+
+.coverage-cell-mono {
+    font-family: ui-monospace, Menlo, Monaco, Consolas, monospace;
+    font-size: 12px;
+    word-break: break-word;
+    max-width: 280px;
+}
+
+.coverage-status-pill {
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    white-space: nowrap;
+}
+
+.coverage-status-pill.ok {
+    background: #1a4d2e;
+    color: #7dcea0;
+}
+
+.coverage-status-pill.gap-jira {
+    background: #4a3f1a;
+    color: #fbbf24;
+}
+
+.coverage-status-pill.gap-auto {
+    background: #312e81;
+    color: #c4b5fd;
+}
+
+.coverage-status-pill.gap-both {
+    background: #4a1a1a;
+    color: #ffb4b4;
+}
+
+.coverage-gap-list {
+    list-style: none;
+    padding: 0;
+    margin: 0 0 12px;
+    font-size: 13px;
+    color: #cbd5e1;
+}
+
+.coverage-gap-list li {
+    padding: 6px 0;
+    border-bottom: 1px solid #333;
+}
+
+.coverage-gap-empty {
+    color: #64748b;
+    font-style: italic;
+}
+
+.coverage-gap-list code {
+    font-size: 12px;
+    color: #a5b4fc;
 }
 
 .impact-jql-row {
@@ -1541,6 +1935,29 @@ input[type=text]:not(.form-control):not(.settings-input) {
     font-weight: 600;
     cursor: pointer;
     line-height: 1;
+}
+
+.framework-ssh-setup-row {
+    align-items: flex-start;
+}
+
+.framework-ssh-setup-btn {
+    width: auto;
+    max-width: 100%;
+    white-space: nowrap;
+    font-size: var(--font-size-sm);
+    font-weight: 600;
+    border-radius: 6px;
+    cursor: pointer;
+    align-self: flex-start;
+}
+
+@media (max-width: 520px) {
+    .framework-ssh-setup-btn {
+        white-space: normal;
+        text-align: left;
+        line-height: 1.35;
+    }
 }
 
 .add-framework-modal {

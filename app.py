@@ -50,6 +50,11 @@ from FrameworkProfile.impact_analyzer import (
     MAX_IMPACT_TEST_MATCH,
     MAX_IMPACT_STORIES_DETAILED,
 )
+from FrameworkProfile.coverage_analyzer import (
+    run_coverage_analysis,
+    fetch_linked_issues,
+    MAX_COVERAGE_JIRA_ISSUES,
+)
 from FrameworkProfile.runtime_cache import get_framework_runtime, clear_framework_runtime
 from FrameworkProfile.user_templates import (
     split_user_data,
@@ -96,7 +101,7 @@ def load_settings():
             raw_data = json.load(file)
         all_projects, _ = split_user_data(raw_data)
         project_settings = all_projects.get(project_name, {})
-        response = {**project_settings, **framework_to_settings_response(load_framework_profile(project_settings))}
+        response = {**project_settings, **framework_to_settings_response(load_framework_profile(project_settings, project_name))}
         return jsonify(response)
 
     except FileNotFoundError:
@@ -124,8 +129,10 @@ def load_project_settings(project_name: str) -> dict:
 def ensure_framework_indexed(project_name: str) -> dict:
     """Auto-discover paths and run a fast index sync when needed."""
     settings = load_project_settings(project_name)
-    profile = load_framework_profile(settings)
-    if not profile.get("enabled") or not profile.get("repoPath", "").strip():
+    profile = load_framework_profile(settings, project_name)
+    if not profile.get("enabled"):
+        return profile
+    if not profile.get("repoPath", "").strip() and not profile.get("indexOnly"):
         return profile
 
     indexer = FrameworkIndexer(project_name, profile)
@@ -145,7 +152,7 @@ def build_framework_context(
     """Build LLM context string from indexed framework artifacts (uses cached index/RAG)."""
     try:
         settings = load_project_settings(project_name)
-        profile = load_framework_profile(settings)
+        profile = load_framework_profile(settings, project_name)
         if not profile.get("enabled"):
             return ""
         runtime = get_framework_runtime(project_name, profile, settings)
@@ -682,7 +689,7 @@ def generate_scenarios():
 
     try:
         settings = load_project_settings(project_name)
-        profile = load_framework_profile(settings)
+        profile = load_framework_profile(settings, project_name)
     except Exception:
         settings = load_project_settings(project_name)
         profile = {}
@@ -734,7 +741,7 @@ def generate_one_story():
         return jsonify({"error": "Error", "message": str(e)}), 404
 
     try:
-        profile = load_framework_profile(settings)
+        profile = load_framework_profile(settings, project_name)
     except Exception:
         profile = {}
 
@@ -939,7 +946,7 @@ def start_generation_batch():
         return jsonify({"error": "Error", "message": str(e)}), 404
 
     try:
-        profile = load_framework_profile(settings)
+        profile = load_framework_profile(settings, project_name)
     except Exception:
         profile = {}
 
@@ -1077,7 +1084,7 @@ def generate_CheckedScenarios():
         return jsonify({"error": "Error", "message": str(e)}), 404
 
     try:
-        profile = load_framework_profile(settings)
+        profile = load_framework_profile(settings, project_name)
     except Exception:
         profile = {}
 
@@ -1117,7 +1124,7 @@ def split_generated_content(content):
 def get_export_paths(project_name: str) -> tuple:
     """Return (base_path, feature_dir, step_def_dir, page_object_dir) for export."""
     settings = load_project_settings(project_name)
-    profile = load_framework_profile(settings)
+    profile = load_framework_profile(settings, project_name)
     template = get_template(profile.get("frameworkType", "custom"))
     output_structure = template.get("outputStructure", {})
 
@@ -1172,16 +1179,25 @@ def framework_status():
         return jsonify({"error": "Project name is required"}), 400
     try:
         settings = load_project_settings(project_name)
-        profile = load_framework_profile(settings)
+        profile = load_framework_profile(settings, project_name)
         indexer = FrameworkIndexer(project_name, profile)
         stats = indexer.get_stats()
         rag = indexer.get_rag_store(settings)
+        from FrameworkProfile.runtime_deps import framework_mount_dependency_status
         return jsonify({
             "enabled": profile.get("enabled", False),
             "frameworkType": profile.get("frameworkType"),
             "repoPath": profile.get("repoPath"),
+            "repoAvailable": profile.get("repoAvailable", False),
+            "indexOnly": profile.get("indexOnly", False),
+            "deployedIndexAvailable": profile.get("deployedIndexAvailable", False),
+            "mountedViaSshfs": profile.get("mountedViaSshfs", False),
+            "localRepoPath": profile.get("localRepoPath", ""),
+            "localPathType": profile.get("localPathType", ""),
+            "mountError": profile.get("mountError", ""),
             **stats,
             **rag.stats(),
+            **framework_mount_dependency_status(),
         })
     except Exception as e:
         return jsonify({"error": str(e)}), 500
@@ -1202,7 +1218,7 @@ def framework_rag_search():
 
     try:
         settings = load_project_settings(project_name)
-        profile = load_framework_profile(settings)
+        profile = load_framework_profile(settings, project_name)
         indexer = FrameworkIndexer(project_name, profile)
         rag = indexer.get_rag_store(settings)
         results = rag.search(query, top_k=top_k, project_settings=settings)
@@ -1215,6 +1231,60 @@ def framework_rag_search():
         })
     except Exception as e:
         return jsonify({"error": str(e)}), 500
+
+
+@app.route("/framework/chat", methods=["POST"])
+def framework_chat():
+    """Answer user questions about the indexed automation framework (RAG + LLM)."""
+    from FrameworkProfile.framework_chat import build_framework_chat_context, build_chat_prompt
+
+    data = request.json or {}
+    project_name = (data.get("project_name") or "").strip()
+    message = (data.get("message") or "").strip()
+    model_provider = (data.get("model_provider") or "Azure").strip()
+    history = data.get("history") or []
+
+    if not project_name:
+        return jsonify({"error": "Project name is required"}), 400
+    if not message:
+        return jsonify({"error": "Message is required"}), 400
+
+    try:
+        settings = load_project_settings(project_name)
+        profile = load_framework_profile(settings, project_name)
+    except (ValueError, FileNotFoundError) as e:
+        return jsonify({"error": str(e)}), 404
+
+    if not profile.get("enabled"):
+        return jsonify({
+            "error": "Framework integration is disabled. Enable it in Settings → Automation Framework.",
+        }), 400
+
+    try:
+        indexer = FrameworkIndexer(project_name, profile)
+        context, _sources = build_framework_chat_context(
+            message, project_name, profile, settings, indexer,
+        )
+        system_prompt, human_prompt = build_chat_prompt(message, context, history)
+
+        llm = LLMConnection()
+        answer = _invoke_llm(
+            llm, model_provider, settings, system_prompt, human_prompt,
+            single_call=True, task_type="analyze",
+        )
+        if not (answer or "").strip():
+            return jsonify({"error": "LLM returned an empty response."}), 502
+
+        stats = indexer.get_stats()
+        return jsonify({
+            "answer": answer.strip(),
+            "indexed": stats.get("indexed", False),
+            "featureCount": stats.get("featureCount", 0),
+        })
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"error": f"Framework chat failed: {e}"}), 500
 
 
 @app.route('/framework/target-candidates', methods=['GET'])
@@ -1230,7 +1300,7 @@ def framework_target_candidates():
 
     try:
         settings = load_project_settings(project_name)
-        profile = load_framework_profile(settings)
+        profile = load_framework_profile(settings, project_name)
         indexer = FrameworkIndexer(project_name, profile)
         candidates = indexer.list_target_candidates(artifact_type)
         return jsonify({"artifactType": artifact_type, "candidates": candidates})
@@ -1256,7 +1326,7 @@ def framework_sync():
         if not settings:
             return jsonify({"error": f"No settings for project {project_name}"}), 404
 
-        profile = load_framework_profile(settings)
+        profile = load_framework_profile(settings, project_name)
         if not profile.get("enabled"):
             return jsonify({"error": "Framework integration is not enabled for this project."}), 400
 
@@ -1268,12 +1338,24 @@ def framework_sync():
 
         if "framework" not in settings:
             settings["framework"] = {}
-        settings["framework"]["lastSyncedAt"] = stats["syncedAt"]
+        if stats.get("syncedAt"):
+            settings["framework"]["lastSyncedAt"] = stats["syncedAt"]
         settings["framework"]["indexStats"] = stats
         all_projects[project_name] = settings
 
         with open(user_file, 'w') as f:
             json.dump(merge_user_data(all_projects, custom_meta), f, indent=2)
+
+        if stats.get("indexOnly"):
+            hint = (
+                "Using copied FrameworkIndex (Settings → 'Use index from local machine' is on). "
+                "Uncheck that option and configure SSH host/user to live-sync from your Mac/Windows path."
+            )
+            return jsonify({
+                "message": stats.get("message") or hint,
+                "stats": stats,
+                "indexOnly": True,
+            })
 
         return jsonify({
             "message": (
@@ -1297,16 +1379,236 @@ def framework_sync():
 
 @app.route('/framework/discover-paths', methods=['POST'])
 def framework_discover_paths():
-    """Auto-detect framework folder paths from a local repo."""
+    """Auto-detect framework folder paths (local disk or SSHFS-mounted path)."""
+    from FrameworkProfile.remote_mount import ensure_local_framework_access
+
     data = request.json or {}
-    repo_path = (data.get("repoPath") or "").strip()
+    local_path = (data.get("repoPath") or "").strip()
     framework_type = data.get("frameworkType", "cucumber-java-selenium")
-    if not repo_path:
+    project_name = (data.get("project_name") or "").strip()
+
+    if not local_path:
         return jsonify({"error": "Repo path is required"}), 400
-    if not os.path.isdir(repo_path):
-        return jsonify({"error": f"Path does not exist: {repo_path}"}), 400
+
+    if project_name:
+        try:
+            settings = load_project_settings(project_name)
+            profile = load_framework_profile(settings, project_name)
+        except (ValueError, FileNotFoundError) as e:
+            return jsonify({"error": str(e)}), 404
+    else:
+        profile = ensure_local_framework_access({
+            "localRepoPath": local_path,
+            "repoPath": local_path,
+            "remoteMount": {
+                "enabled": bool(data.get("frameworkAutoMount", True)),
+                "sshHost": (data.get("frameworkSshHost") or "").strip(),
+                "sshUser": (data.get("frameworkSshUser") or "").strip(),
+                "sshPort": int(data.get("frameworkSshPort") or 22),
+                "sshKeyPath": (data.get("frameworkSshKeyPath") or "").strip(),
+            },
+        }, project_name)
+
+    repo_path = profile.get("repoPath", "")
+    if profile.get("mountError"):
+        return jsonify({"error": f"SSH mount failed: {profile['mountError']}"}), 400
+    if not repo_path or not os.path.isdir(repo_path):
+        from FrameworkProfile.profile_loader import framework_repo_path_error
+        return jsonify({"error": framework_repo_path_error(local_path, project_name)}), 400
+
     discovered = discover_framework_paths(repo_path, framework_type)
-    return jsonify({"discovered": discovered})
+    payload = {"discovered": discovered, "resolvedRepoPath": repo_path}
+    if profile.get("mountedViaSshfs"):
+        payload["mountedViaSshfs"] = True
+    return jsonify(payload)
+
+
+def _persist_framework_remote_mount(
+    project_name: str,
+    ssh_host: str,
+    ssh_user: str,
+    key_path: str,
+    local_repo_path: str = "",
+) -> dict:
+    """Save SSH mount settings into the current user's project JSON."""
+    from FrameworkProfile.client_ssh_setup import (
+        build_env_exports,
+        merge_remote_mount_into_framework,
+    )
+
+    user_file = get_user_file_path()
+    with open(user_file, "r", encoding="utf-8") as f:
+        raw_data = json.load(f)
+    all_projects, custom_meta = split_user_data(raw_data)
+    if project_name not in all_projects:
+        raise ValueError(f"No settings for project {project_name}")
+
+    existing_fw = all_projects[project_name].get("framework") or {}
+    if not local_repo_path:
+        local_repo_path = (
+            existing_fw.get("localRepoPath")
+            or existing_fw.get("repoPath")
+            or ""
+        )
+    all_projects[project_name]["framework"] = merge_remote_mount_into_framework(
+        existing_fw,
+        ssh_host,
+        ssh_user,
+        key_path,
+        local_repo_path,
+    )
+    with open(user_file, "w", encoding="utf-8") as f:
+        json.dump(merge_user_data(all_projects, custom_meta), f, indent=2)
+
+    return {
+        "sshHost": ssh_host,
+        "sshUser": ssh_user,
+        "sshKeyPath": key_path,
+        "localRepoPath": local_repo_path,
+        "envExports": build_env_exports(ssh_host, ssh_user, key_path, project_name),
+    }
+
+
+@app.route("/framework/client-detect", methods=["GET"])
+def framework_client_detect():
+    """Detect SSH host/user on the machine running this request handler (run client script on Mac)."""
+    from FrameworkProfile.client_ssh_setup import detect_client_machine
+    return jsonify(detect_client_machine())
+
+
+@app.route("/framework/ssh-setup/prepare", methods=["POST"])
+def framework_ssh_setup_prepare():
+    """Create server SSH key pair; return public key for the client to authorize."""
+    from FrameworkProfile.client_ssh_setup import ensure_server_ssh_keypair
+
+    data = request.json or {}
+    project_name = (data.get("project_name") or "").strip()
+    if not project_name:
+        return jsonify({"error": "project_name is required"}), 400
+    try:
+        key_info = ensure_server_ssh_keypair(project_name)
+        return jsonify({
+            "project_name": project_name,
+            "publicKey": key_info["publicKey"],
+            "privateKeyPath": key_info["privateKeyPath"],
+            "keyCreated": key_info.get("created", False),
+            "instructions": (
+                "Run scripts/setup_client_ssh.py on your Mac/Windows machine, "
+                "or click 'Auto-setup SSH from this computer' in Settings."
+            ),
+        })
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/framework/ssh-setup/complete", methods=["POST"])
+def framework_ssh_setup_complete():
+    """Save client-detected host/user and server key path after authorized_keys is updated."""
+    data = request.json or {}
+    project_name = (data.get("project_name") or "").strip()
+    ssh_host = (data.get("sshHost") or "").strip()
+    ssh_user = (data.get("sshUser") or "").strip()
+    local_repo_path = (data.get("localRepoPath") or "").strip()
+
+    if not project_name or not ssh_host or not ssh_user:
+        return jsonify({"error": "project_name, sshHost, and sshUser are required"}), 400
+
+    from FrameworkProfile.client_ssh_setup import ensure_server_ssh_keypair
+
+    try:
+        key_info = ensure_server_ssh_keypair(project_name)
+        result = _persist_framework_remote_mount(
+            project_name,
+            ssh_host,
+            ssh_user,
+            key_info["privateKeyPath"],
+            local_repo_path,
+        )
+        return jsonify({
+            "message": "SSH mount settings saved. Run Framework Hub → Sync on the server.",
+            **result,
+        })
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 404
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/framework/ssh-setup/auto-local", methods=["POST"])
+def framework_ssh_setup_auto_local():
+    """
+    One-click setup when Flask runs on the same machine as the framework repo
+    (local dev). Detects user/host, authorizes server key, saves settings.
+    """
+    from FrameworkProfile.client_ssh_setup import (
+        detect_client_machine,
+        ensure_server_ssh_keypair,
+        install_public_key_on_client,
+    )
+
+    data = request.json or {}
+    project_name = (data.get("project_name") or "").strip()
+    local_repo_path = (data.get("localRepoPath") or "").strip()
+    if not project_name:
+        return jsonify({"error": "project_name is required"}), 400
+
+    try:
+        detected = detect_client_machine()
+        ssh_user = detected.get("username", "")
+        ssh_host = detected.get("suggestedSshHost", "")
+        if not ssh_host or not ssh_user:
+            return jsonify({
+                "error": "Could not detect SSH host or user on this machine.",
+                "detected": detected,
+            }), 400
+
+        key_info = ensure_server_ssh_keypair(project_name)
+        inst = install_public_key_on_client(key_info["publicKey"])
+        if not inst.get("installed"):
+            return jsonify({"error": inst.get("error", "Failed to install public key")}), 500
+
+        result = _persist_framework_remote_mount(
+            project_name,
+            ssh_host,
+            ssh_user,
+            key_info["privateKeyPath"],
+            local_repo_path,
+        )
+        return jsonify({
+            "message": "SSH settings auto-configured on this machine.",
+            "detected": detected,
+            "authorizedKeys": inst.get("path"),
+            **result,
+        })
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 404
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/framework/ssh-setup/command", methods=["GET"])
+def framework_ssh_setup_command():
+    """Return a copy-paste command to run on the user's Mac/PC."""
+    project_name = (request.args.get("project_name") or "").strip()
+    if not project_name:
+        return jsonify({"error": "project_name is required"}), 400
+    base = request.url_root.rstrip("/")
+    fw_path = (request.args.get("framework_path") or "").strip()
+    cmd = (
+        f"python3 scripts/setup_client_ssh.py --server {base} --project {project_name}"
+    )
+    if fw_path:
+        cmd += f' --framework-path "{fw_path}"'
+    return jsonify({
+        "command": cmd,
+        "project_name": project_name,
+        "serverUrl": base,
+        "note": (
+            "Run this in Terminal on your Mac (or PC with Python) while logged in. "
+            "It detects your IP/Tailscale hostname and username, installs the server SSH key, "
+            "and updates Settings automatically."
+        ),
+    })
 
 
 @app.route('/framework/apply-template', methods=['POST'])
@@ -1328,7 +1630,7 @@ def framework_apply_template():
 def _get_framework_context_for_project(project_name: str):
     """Load settings, profile, and indexer for a project."""
     settings = load_project_settings(project_name)
-    profile = load_framework_profile(settings)
+    profile = load_framework_profile(settings, project_name)
     indexer = FrameworkIndexer(project_name, profile)
     return settings, profile, indexer
 
@@ -1533,7 +1835,7 @@ def save_to_github():
             return jsonify({"error": "Project name is required"}), 400
 
         settings = load_project_settings(project_name)
-        profile = load_framework_profile(settings)
+        profile = load_framework_profile(settings, project_name)
         github_token = settings.get("githubtoken", "").strip()
         repo_name = settings.get("repositoryname", "").strip()
         repo_owner = settings.get("githubowner", "").strip()
@@ -1643,6 +1945,14 @@ def save_settings():
             framework_config["lastSyncedAt"] = existing["framework"]["lastSyncedAt"]
             framework_config["indexStats"] = existing["framework"].get("indexStats", {})
 
+        existing_fw = existing.get("framework") or {}
+        framework_config.setdefault("remoteMount", existing_fw.get("remoteMount", {}))
+        if not framework_config["remoteMount"].get("sshHost") and existing_fw.get("remoteMount", {}).get("sshHost"):
+            framework_config["remoteMount"] = {
+                **existing_fw.get("remoteMount", {}),
+                **framework_config.get("remoteMount", {}),
+            }
+
         all_projects[project_name] = {
             "jiraurl": data.get("jiraurl"),
             "jiraemail": data.get("jiraemail"),
@@ -1667,10 +1977,12 @@ def save_settings():
         with open(user_file, 'w') as file:
             json.dump(merge_user_data(all_projects, custom_meta), file, indent=2)
 
-        if framework_config.get("enabled") and framework_config.get("repoPath"):
+        if framework_config.get("enabled"):
             try:
-                indexer = FrameworkIndexer(project_name, load_framework_profile({"framework": framework_config}))
-                indexer.sync(quick=True)
+                prof = load_framework_profile({"framework": framework_config}, project_name)
+                if prof.get("repoAvailable") or prof.get("indexOnly"):
+                    indexer = FrameworkIndexer(project_name, prof)
+                    indexer.sync(quick=True)
             except Exception:
                 pass
 
@@ -1726,6 +2038,101 @@ def save_context():
     except Exception as e:
         return jsonify({"message": "Error saving context", "error": str(e)}), 500
    
+@app.route("/coverage/preview", methods=["GET"])
+def coverage_preview():
+    """Return JQL and story count for coverage analysis UI."""
+    project_name = request.args.get("project_name", "").strip()
+    if not project_name:
+        return jsonify({"error": "Error", "message": "No project specified."}), 400
+    try:
+        jira = load_jira_settings(project_name)
+    except ValueError as e:
+        return jsonify({"error": "Error", "message": str(e)}), 400
+
+    try:
+        issues = search_jira_issues(
+            jira["jira_url"], jira["email"], jira["api_key"], jira["jql_query"],
+            max_results=MAX_COVERAGE_JIRA_ISSUES,
+            fields=["summary", "status", "issuetype"],
+        )
+        return jsonify({
+            "jql_query": jira["jql_query"],
+            "story_count": len(issues),
+            "jira_fetch_cap": MAX_COVERAGE_JIRA_ISSUES,
+            "test_source": "issuelinks_and_subtasks_on_each_story",
+        })
+    except Exception as e:
+        return jsonify({"error": "Error", "message": f"Failed to fetch Jira preview: {e}"}), 500
+
+
+@app.route("/coverage/analyze", methods=["POST"])
+def coverage_analyze():
+    """Map Jira user stories to test cases and automation scenarios; report gaps."""
+    data = request.json or {}
+    project_name = (data.get("project_name") or "").strip()
+    jql_override = (data.get("jql_query") or "").strip()
+
+    if not project_name:
+        return jsonify({"error": "Error", "message": "No project specified."}), 400
+
+    try:
+        settings = load_project_settings(project_name)
+        jira = load_jira_settings(project_name)
+    except (ValueError, FileNotFoundError) as e:
+        return jsonify({"error": "Error", "message": str(e)}), 404
+
+    jql_query = jql_override or jira["jql_query"]
+    if not jql_query:
+        return jsonify({"error": "Error", "message": "JQL query is empty. Set it in Settings."}), 400
+
+    story_fields = [
+        "summary", "description", "status", "components", "issuetype",
+        "issuelinks", "subtasks",
+    ]
+    try:
+        stories_raw = search_jira_issues(
+            jira["jira_url"], jira["email"], jira["api_key"], jql_query,
+            max_results=MAX_COVERAGE_JIRA_ISSUES,
+            fields=story_fields,
+        )
+    except Exception as e:
+        return jsonify({"error": "Error", "message": f"Failed to fetch Jira stories: {e}"}), 500
+
+    if not stories_raw:
+        return jsonify({
+            "error": "Error",
+            "message": "No user stories found for the JQL query. Check Settings → Jira Query.",
+        }), 404
+
+    def _search_linked(jql_batch: str, max_results: int, fields: list) -> list:
+        return search_jira_issues(
+            jira["jira_url"], jira["email"], jira["api_key"], jql_batch,
+            max_results=max_results,
+            fields=fields,
+        )
+
+    linked_issues_raw, linked_keys_count = fetch_linked_issues(
+        stories_raw, _search_linked
+    )
+
+    framework_index = load_framework_index_for_project(project_name, settings)
+
+    result = run_coverage_analysis(
+        stories_raw,
+        linked_issues_raw,
+        framework_index,
+        jql_query,
+        project_name,
+        linked_keys_discovered=linked_keys_count,
+    )
+    if linked_keys_count == 0:
+        result["link_warning"] = (
+            "No issuelinks or subtasks found on user stories. "
+            "Link Test cases to stories in Jira (Tests / is tested by / subtasks) and run again."
+        )
+    return jsonify(result)
+
+
 @app.route("/impact/preview", methods=["GET"])
 def impact_preview():
     """Return JQL and story count for impact analysis UI."""
@@ -1800,7 +2207,7 @@ def analyze():
     framework_index = load_framework_index_for_project(project_name, settings)
     rag_store = None
     if framework_index:
-        profile = load_framework_profile(settings)
+        profile = load_framework_profile(settings, project_name)
         rag_store = FrameworkIndexer(project_name, profile).get_rag_store(settings)
 
     test_map = match_test_cases_for_stories(
@@ -1872,6 +2279,23 @@ def extract_description(doc_dict):
             if text.strip() and not text.lower().startswith("acceptance criteria"):
                 parts.append(text.strip())
     return " ".join(parts)
+
+
+def _start_background_local_agent():
+    """Mac/Windows dev: local agent lets the browser run SSH setup without Terminal."""
+    if os.environ.get("GENAI_QE_DISABLE_LOCAL_AGENT") == "1":
+        return
+    try:
+        import platform
+        if platform.system() not in ("Darwin", "Windows"):
+            return
+        from FrameworkProfile.local_agent import ensure_local_agent_running
+        ensure_local_agent_running()
+    except Exception:
+        pass
+
+
+_start_background_local_agent()
 
 
 if __name__ == '__main__':

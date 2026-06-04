@@ -312,6 +312,12 @@ function getFrameworkSettingsPayload() {
         frameworkEnabled: document.getElementById("framework_enabled")?.checked || false,
         frameworkType: document.getElementById("framework_type")?.value || "cucumber-java-selenium",
         frameworkRepoPath: document.getElementById("framework_repo_path")?.value || "",
+        frameworkUseDeployedIndex: document.getElementById("framework_use_deployed_index")?.checked || false,
+        frameworkAutoMount: document.getElementById("framework_auto_mount")?.checked ?? true,
+        frameworkSshHost: document.getElementById("framework_ssh_host")?.value || "",
+        frameworkSshUser: document.getElementById("framework_ssh_user")?.value || "",
+        frameworkSshPort: parseInt(document.getElementById("framework_ssh_port")?.value, 10) || 22,
+        frameworkSshKeyPath: document.getElementById("framework_ssh_key")?.value || "",
         frameworkReuseSteps: document.getElementById("framework_reuse_steps")?.checked ?? true,
         frameworkCustomContext: document.getElementById("framework_custom_context")?.value || "",
     };
@@ -331,10 +337,139 @@ function renderDiscoveredPathsHtml(discovered) {
     ).join("")}</div>`;
 }
 
+const GENAI_LOCAL_AGENT_URL = "http://127.0.0.1:5099";
+
+/** True when framework is enabled, path set, and SSH host not configured yet. */
+function needsAutomaticSshSetup() {
+    if (!document.getElementById("framework_enabled")?.checked) return false;
+    if (document.getElementById("framework_use_deployed_index")?.checked) return false;
+    const path = document.getElementById("framework_repo_path")?.value?.trim();
+    if (!path) return false;
+    return !document.getElementById("framework_ssh_host")?.value?.trim();
+}
+
+function applySshSetupToForm(data) {
+    if (data.sshHost) document.getElementById("framework_ssh_host").value = data.sshHost;
+    if (data.sshUser) document.getElementById("framework_ssh_user").value = data.sshUser;
+    if (data.sshKeyPath) document.getElementById("framework_ssh_key").value = data.sshKeyPath;
+    const deployedIdx = document.getElementById("framework_use_deployed_index");
+    if (deployedIdx) deployedIdx.checked = false;
+}
+
+/** Call Mac/PC local agent (same as setup_client_ssh.py) from the browser. */
+async function tryLocalAgentSshSetup(projectName, fwPath) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 120000);
+    try {
+        const resp = await fetch(`${GENAI_LOCAL_AGENT_URL}/genai-qe/client-setup`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                serverUrl: window.location.origin,
+                project_name: projectName,
+                localRepoPath: fwPath,
+            }),
+            signal: controller.signal,
+        });
+        const data = await resp.json();
+        if (!resp.ok || !data.ok) {
+            return { ok: false, error: data.error || "Local agent setup failed" };
+        }
+        return { ok: true, data };
+    } catch (err) {
+        return { ok: false, error: String(err) };
+    } finally {
+        clearTimeout(timeout);
+    }
+}
+
+/**
+ * Run setup_client_ssh flow automatically (local agent or server auto-local).
+ * @param {{ silent?: boolean, force?: boolean }} options
+ */
+async function runAutomaticClientSshSetup(options = {}) {
+    const silent = Boolean(options.silent);
+    const force = Boolean(options.force);
+    const projectName = document.getElementById("projectSelect")?.value;
+    const fwPath = document.getElementById("framework_repo_path")?.value?.trim() || "";
+    const hintEl = document.getElementById("frameworkSshSetupHint");
+
+    if (!projectName || (!force && !needsAutomaticSshSetup())) {
+        return { ok: false, skipped: true };
+    }
+
+    const sessionKey = `genai_ssh_auto_${projectName}_${location.origin}`;
+    if (!force && sessionStorage.getItem(sessionKey) === "done") {
+        return { ok: true, skipped: true, cached: true };
+    }
+
+    if (!silent) startSpinner();
+    try {
+        const isLocalApp = location.hostname === "localhost" || location.hostname === "127.0.0.1";
+
+        if (isLocalApp) {
+            const resp = await fetch("/framework/ssh-setup/auto-local", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ project_name: projectName, localRepoPath: fwPath }),
+            });
+            const data = await resp.json();
+            if (!resp.ok || data.error) {
+                if (!silent) showAlert(data.error || "Auto-setup failed.");
+                return { ok: false, error: data.error };
+            }
+            applySshSetupToForm(data);
+            if (hintEl) hintEl.textContent = `Auto-configured: ${data.sshUser}@${data.sshHost}`;
+            sessionStorage.setItem(sessionKey, "done");
+            if (!silent) showAlert(data.message || "SSH configured automatically.");
+            return { ok: true, data };
+        }
+
+        const agentResult = await tryLocalAgentSshSetup(projectName, fwPath);
+        if (agentResult.ok) {
+            applySshSetupToForm(agentResult.data);
+            if (hintEl) {
+                hintEl.textContent = `Auto-configured via local agent: ${agentResult.data.sshUser}@${agentResult.data.sshHost}. Saving settings…`;
+            }
+            sessionStorage.setItem(sessionKey, "done");
+            if (!silent) showAlert("SSH configured automatically from this computer.");
+            return { ok: true, data: agentResult.data };
+        }
+
+        if (!silent) {
+            console.warn("Local agent:", agentResult.error);
+            showAlert(
+                "Could not reach the local setup agent on this Mac. "
+                + "On your Mac, from the GenAI-QE-Accelerator folder run: "
+                + "bash install_mac_local_agent.sh "
+                + "(or: cd <repo> && bash scripts/install_mac_local_agent.sh). "
+                + "Or keep python app.py running on your Mac. Then open Settings again."
+            );
+        }
+        return { ok: false, error: agentResult.error };
+    } catch (err) {
+        console.error(err);
+        if (!silent) showAlert("Automatic SSH setup failed.");
+        return { ok: false, error: String(err) };
+    } finally {
+        if (!silent) endSpinner();
+    }
+}
+
+/** Manual trigger for the same automatic SSH setup flow. */
+async function autoSetupClientSsh() {
+    if (!document.getElementById("projectSelect")?.value) {
+        showAlert("Please select a project first.");
+        return;
+    }
+    await runAutomaticClientSshSetup({ silent: false, force: true });
+}
+
 /** Calls the server to discover framework paths and updates the settings info panel. */
 async function previewDiscoveredPaths() {
     const repoPath = document.getElementById("framework_repo_path")?.value?.trim();
     const frameworkType = document.getElementById("framework_type")?.value;
+    const projectName = document.getElementById("projectSelect")?.value || "";
     const infoEl = document.getElementById("frameworkDiscoveredInfo");
     if (!infoEl || !repoPath) {
         if (infoEl) infoEl.innerHTML = "";
@@ -345,11 +480,17 @@ async function previewDiscoveredPaths() {
         const resp = await fetch("/framework/discover-paths", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ repoPath, frameworkType }),
+            body: JSON.stringify({
+                repoPath,
+                frameworkType,
+                project_name: projectName,
+                ...getFrameworkSettingsPayload(),
+            }),
         });
         const data = await resp.json();
         if (resp.ok && data.discovered) {
-            infoEl.innerHTML = renderDiscoveredPathsHtml(data.discovered);
+            const mountNote = data.mountedViaSshfs ? " <em>(mounted via SSH)</em>" : "";
+            infoEl.innerHTML = mountNote + renderDiscoveredPathsHtml(data.discovered);
         } else {
             infoEl.textContent = data.error || "";
         }
@@ -379,13 +520,19 @@ async function loadFrameworkStatus() {
             if (data.indexed) {
                 const rag = data.ragChunkCount || 0;
                 const ast = data.astStepCount || 0;
+                const mode = data.mountedViaSshfs
+                    ? "SSH mount"
+                    : (data.indexOnly ? "deployed index" : "local repo");
                 badge.textContent = `Framework: ${data.featureCount}F / ${data.totalSteps}S / RAG:${rag}`;
                 badge.className = "framework-status-badge indexed";
                 if (info) {
+                    const sshNote = data.remoteMountReady === false
+                        ? ` | SSHFS: install on server (${data.installInstructions || "see requirements.txt"})`
+                        : "";
                     info.textContent = (
-                        `Last synced: ${data.syncedAt || "unknown"} | `
+                        `Source: ${mode} | Last synced: ${data.syncedAt || "unknown"} | `
                         + `${data.stepDefCount} step files, ${data.pageObjectCount} pages | `
-                        + `AST: ${ast} steps, RAG: ${rag} chunks`
+                        + `AST: ${ast} steps, RAG: ${rag} chunks${sshNote}`
                     );
                 }
             } else {
@@ -411,6 +558,10 @@ async function syncFramework() {
         return;
     }
 
+    if (needsAutomaticSshSetup()) {
+        await runAutomaticClientSshSetup({ silent: true, force: true });
+    }
+
     startSpinner();
     try {
         const resp = await fetch("/framework/sync", {
@@ -423,7 +574,9 @@ async function syncFramework() {
             showAlert(data.error || "Framework sync failed.");
             return;
         }
-        showAlert(data.message || "Framework synced successfully.");
+        showAlert(data.message || (data.indexOnly
+            ? "Using deployed index from local machine."
+            : "Framework synced successfully."));
         await loadFrameworkStatus();
     } catch (err) {
         console.error(err);
@@ -1039,6 +1192,221 @@ async function impactAnalysisModelGenerate() {
     }
 }
 
+// --- Coverage analysis ---
+
+/** Format automation cell: feature file → scenario names. */
+function formatAutomationCell(automationTests) {
+    if (!automationTests || !automationTests.length) return "";
+    return automationTests.map((entry) => {
+        const file = (entry.file || "").split("/").pop();
+        const scenarios = (entry.scenarios || []).filter(Boolean);
+        if (scenarios.length) {
+            const shown = scenarios.slice(0, 8).join("; ");
+            const suffix = scenarios.length > 8 ? "…" : "";
+            return `${file}: ${shown}${suffix}`;
+        }
+        return file;
+    }).join(" | ");
+}
+
+/** Loads JQL preview for coverage tab. */
+async function loadCoveragePreview() {
+    const projectName = getActiveProjectName();
+    const jqlEl = document.getElementById("coverage-jql-query");
+    const countEl = document.getElementById("coverage-story-count");
+
+    if (!projectName) {
+        if (countEl) countEl.textContent = "Select a project in Settings.";
+        return;
+    }
+    if (countEl) countEl.textContent = "Loading from Jira…";
+
+    try {
+        const resp = await fetch(`/coverage/preview?project_name=${encodeURIComponent(projectName)}`);
+        const data = await resp.json();
+        if (!resp.ok || data.error) {
+            throw new Error(data.message || data.error || "Failed to load preview");
+        }
+        if (jqlEl && !jqlEl.dataset.userEdited) {
+            jqlEl.value = data.jql_query || "";
+        }
+        if (countEl) {
+            let msg = `${data.story_count ?? 0} user stories in scope`;
+            msg += " — test cases loaded from each story's Jira links";
+            if ((data.story_count ?? 0) >= (data.jira_fetch_cap || 500)) {
+                msg += ` (fetch limit ${data.jira_fetch_cap}; narrow JQL if needed)`;
+            }
+            countEl.textContent = msg;
+        }
+    } catch (err) {
+        if (countEl) countEl.textContent = err.message || "Could not load Jira preview.";
+    }
+}
+
+function showCoverageProgress(pct, detail) {
+    const panel = document.getElementById("coverageProgressPanel");
+    const bar = document.getElementById("coverageProgressBar");
+    const detailEl = document.getElementById("coverageProgressDetail");
+    if (panel) panel.hidden = false;
+    if (bar) bar.style.width = `${Math.min(100, pct)}%`;
+    if (detailEl && detail) detailEl.textContent = detail;
+}
+
+function hideCoverageProgress() {
+    const panel = document.getElementById("coverageProgressPanel");
+    if (panel) panel.hidden = true;
+}
+
+function renderCoverageStats(summary) {
+    const panel = document.getElementById("coverageSummaryPanel");
+    const grid = document.getElementById("coverageStatGrid");
+    if (!panel || !grid || !summary) return;
+
+    const stats = [
+        { label: "Stories", value: summary.stories_total },
+        { label: "Linked keys", value: summary.linked_issue_keys_found ?? "—" },
+        { label: "With Jira tests", value: `${summary.with_jira_test_cases} (${summary.jira_test_coverage_pct}%)` },
+        { label: "With automation", value: `${summary.with_automation} (${summary.automation_coverage_pct}%)` },
+        { label: "Fully covered", value: summary.fully_covered },
+        { label: "Missing Jira tests", value: summary.missing_jira_test_cases_count, warn: true },
+        { label: "Missing automation", value: summary.missing_automation_count, warn: true },
+    ];
+    grid.innerHTML = stats.map((s) => `
+        <div class="coverage-stat-card${s.warn ? " warn" : ""}">
+            <span class="coverage-stat-value">${escapeHtml(String(s.value))}</span>
+            <span class="coverage-stat-label">${escapeHtml(s.label)}</span>
+        </div>
+    `).join("");
+    panel.hidden = false;
+}
+
+function renderCoverageTables(data) {
+    const wrap = document.getElementById("coverageTablesWrap");
+    const mapBody = document.getElementById("coverageMapBody");
+    const jiraList = document.getElementById("coverageMissingJiraList");
+    const autoList = document.getElementById("coverageMissingAutoList");
+    const orphanList = document.getElementById("coverageOrphanList");
+    if (!wrap) return;
+
+    if (mapBody) {
+        mapBody.innerHTML = (data.rows || []).map((r) => {
+            const jiraIds = (r.jira_test_cases || []).map((t) => t.id).join(", ") || "—";
+            const autoText = (r.automation_display
+                || formatAutomationCell(r.automation_tests)).trim() || "—";
+            let status = "OK";
+            let statusClass = "ok";
+            if (r.missing_jira_test_cases) {
+                status = "Missing linked Jira test";
+                statusClass = "gap-jira";
+            } else if (r.missing_automation) {
+                status = "Missing automation scenarios";
+                statusClass = "gap-auto";
+            } else if (r.has_automation) {
+                status = "Mapped";
+                statusClass = "ok";
+            }
+            return `<tr>
+                <td><strong>${escapeHtml(r.story_id)}</strong><br><span class="coverage-story-title">${escapeHtml((r.title || "").slice(0, 80))}</span></td>
+                <td class="coverage-cell-mono">${escapeHtml(jiraIds)}</td>
+                <td class="coverage-cell-mono">${escapeHtml(autoText)}</td>
+                <td><span class="coverage-status-pill ${statusClass}">${escapeHtml(status)}</span></td>
+            </tr>`;
+        }).join("");
+    }
+
+    const fillGapList = (el, items, formatter) => {
+        if (!el) return;
+        if (!items || !items.length) {
+            el.innerHTML = "<li class=\"coverage-gap-empty\">None</li>";
+            return;
+        }
+        el.innerHTML = items.map(formatter).join("");
+    };
+
+    fillGapList(jiraList, data.missing_jira_test_cases, (r) =>
+        `<li><strong>${escapeHtml(r.story_id)}</strong> — ${escapeHtml(r.title || "")}</li>`
+    );
+    fillGapList(autoList, data.missing_automation, (r) => {
+        const extra = r.jira_test_count ? ` (${r.jira_test_count} Jira test(s), no automation)` : "";
+        return `<li><strong>${escapeHtml(r.story_id)}</strong> — ${escapeHtml((r.title || "").slice(0, 70))}${escapeHtml(extra)}</li>`;
+    });
+    fillGapList(orphanList, data.orphan_automation, (o) =>
+        `<li><code>${escapeHtml(o.file || "")}</code>${o.scenarios?.length ? ` — ${escapeHtml(o.scenarios.slice(0, 2).join(", "))}` : ""}</li>`
+    );
+
+    wrap.hidden = false;
+}
+
+/** Run coverage analysis: Jira stories ↔ test cases ↔ automation. */
+async function runCoverageAnalysis() {
+    const jqlEl = document.getElementById("coverage-jql-query");
+    const reportEl = document.getElementById("coverage-report-text");
+    const btn = document.getElementById("btnCoverageAnalyse");
+    const opts = getGenerationOptions();
+
+    const err = validateGenerationOptions(opts);
+    if (err) {
+        showAlert(err);
+        return;
+    }
+
+    const jqlQuery = jqlEl?.value?.trim() || "";
+    if (!jqlQuery) {
+        showAlert("User stories JQL is empty. Set it in Settings or enter a query above.");
+        return;
+    }
+
+    if (generationInProgress) {
+        showAlert("Another operation is in progress. Please wait.");
+        return;
+    }
+
+    generationInProgress = true;
+    if (btn) btn.disabled = true;
+    if (reportEl) reportEl.value = "";
+    const tablesWrap = document.getElementById("coverageTablesWrap");
+    const summaryPanel = document.getElementById("coverageSummaryPanel");
+    if (tablesWrap) tablesWrap.hidden = true;
+    if (summaryPanel) summaryPanel.hidden = true;
+    showCoverageProgress(10, "Fetching user stories and linked test cases from Jira…");
+    startSpinner("Running coverage analysis…");
+
+    try {
+        showCoverageProgress(35, "Mapping automation from framework index…");
+        const response = await fetchWithTimeout("/coverage/analyze", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                project_name: opts.projectName,
+                jql_query: jqlQuery,
+            }),
+        }, 120000);
+
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || data.error) {
+            throw new Error(data.message || data.error || `Request failed (${response.status})`);
+        }
+
+        showCoverageProgress(100, "Done");
+        if (data.link_warning) {
+            showAlert(data.link_warning);
+        }
+
+        renderCoverageStats(data.summary);
+        renderCoverageTables(data);
+        if (reportEl) reportEl.value = data.report || "";
+        switchAppTab("coverage");
+    } catch (error) {
+        console.error("Coverage analysis failed:", error);
+        showAlert(error.message || "Failed to run coverage analysis.");
+    } finally {
+        generationInProgress = false;
+        if (btn) btn.disabled = false;
+        setTimeout(hideCoverageProgress, 800);
+        endSpinner();
+    }
+}
+
 // --- Generation UI state ---
 
 /** Updates story button label and clears content when single/multi mode changes. */
@@ -1084,8 +1452,14 @@ function switchAppTab(tabId) {
     document.querySelectorAll('.app-nav-tab').forEach(t => t.classList.remove('active'));
     document.getElementById('tab-panel-' + tabId)?.classList.add('active');
     document.getElementById('tab-btn-' + tabId)?.classList.add('active');
+    if (tabId !== 'framework') {
+        toggleFrameworkChatPanel(false);
+    }
     if (tabId === 'impact') {
         loadImpactPreview();
+    }
+    if (tabId === 'coverage') {
+        loadCoveragePreview();
     }
 }
 
@@ -1371,6 +1745,16 @@ function clearSettingsFields() {
     document.getElementById("framework_enabled").checked = false;
     document.getElementById("framework_type").value = "cucumber-java-selenium";
     document.getElementById("framework_repo_path").value = "";
+    const deployedIdx = document.getElementById("framework_use_deployed_index");
+    if (deployedIdx) deployedIdx.checked = false;
+    const autoMount = document.getElementById("framework_auto_mount");
+    if (autoMount) autoMount.checked = true;
+    ["framework_ssh_host", "framework_ssh_user", "framework_ssh_key"].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) el.value = "";
+    });
+    const sshPort = document.getElementById("framework_ssh_port");
+    if (sshPort) sshPort.value = "22";
     document.getElementById("framework_reuse_steps").checked = true;
     document.getElementById("framework_custom_context").value = "";
     const discoveredInfo = document.getElementById("frameworkDiscoveredInfo");
@@ -1468,6 +1852,10 @@ async function saveSettingsModal() {
     }
 
     try {
+        if (frameworkPayload.frameworkEnabled && frameworkPayload.frameworkRepoPath) {
+            await runAutomaticClientSshSetup({ silent: true, force: needsAutomaticSshSetup() });
+            Object.assign(data, getFrameworkSettingsPayload());
+        }
         const response = await fetch("/save_settings", {
             method: "POST",
             headers: {"Content-Type": "application/json"},
@@ -1492,6 +1880,121 @@ function toggleLLMFields() {
   document.getElementById("openAIFields").style.display = llm === "OpenAI" ? "block" : "none";
 
   refreshContent();
+}
+
+// --- Framework Hub chat ---
+
+const frameworkChatHistory = [];
+
+function toggleFrameworkChatPanel(forceOpen) {
+    const panel = document.getElementById("frameworkChatPanel");
+    const toggle = document.getElementById("frameworkChatToggle");
+    if (!panel || !toggle) return;
+
+    const open = typeof forceOpen === "boolean" ? forceOpen : panel.hidden;
+    panel.hidden = !open;
+    toggle.setAttribute("aria-expanded", open ? "true" : "false");
+    toggle.querySelector("span").textContent = open ? "Close" : "Framework Assistant";
+
+    if (open) {
+        document.getElementById("frameworkChatInput")?.focus();
+    }
+}
+
+function frameworkChatInputKeydown(event) {
+    if (event.key === "Enter" && !event.shiftKey) {
+        event.preventDefault();
+        sendFrameworkChatMessage();
+    }
+}
+
+function askFrameworkChatSuggestion(btn) {
+    toggleFrameworkChatPanel(true);
+    const input = document.getElementById("frameworkChatInput");
+    if (input && btn?.textContent) {
+        input.value = btn.textContent.trim();
+        sendFrameworkChatMessage();
+    }
+}
+
+function appendFrameworkChatBubble(role, text) {
+    const container = document.getElementById("frameworkChatMessages");
+    if (!container) return;
+
+    const welcome = container.querySelector(".framework-chat-welcome");
+    if (welcome) welcome.remove();
+
+    const bubble = document.createElement("div");
+    bubble.className = `framework-chat-bubble ${role}`;
+    const textEl = document.createElement("div");
+    textEl.textContent = text;
+    bubble.appendChild(textEl);
+
+    container.appendChild(bubble);
+    container.scrollTop = container.scrollHeight;
+}
+
+function appendFrameworkChatTyping() {
+    const container = document.getElementById("frameworkChatMessages");
+    if (!container) return null;
+    const el = document.createElement("div");
+    el.className = "framework-chat-typing";
+    el.id = "frameworkChatTyping";
+    el.textContent = "Searching framework and thinking…";
+    container.appendChild(el);
+    container.scrollTop = container.scrollHeight;
+    return el;
+}
+
+async function sendFrameworkChatMessage() {
+    const input = document.getElementById("frameworkChatInput");
+    const sendBtn = document.getElementById("btnFrameworkChatSend");
+    const projectName = document.getElementById("projectSelect")?.value;
+    const message = input?.value?.trim();
+
+    if (!projectName) {
+        showAlert("Please select a project first.");
+        return;
+    }
+    if (!message) return;
+
+    toggleFrameworkChatPanel(true);
+    appendFrameworkChatBubble("user", message);
+    frameworkChatHistory.push({ role: "user", content: message });
+    if (input) input.value = "";
+    if (sendBtn) sendBtn.disabled = true;
+
+    const typing = appendFrameworkChatTyping();
+
+    try {
+        const resp = await fetch("/framework/chat", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                project_name: projectName,
+                message,
+                model_provider: document.getElementById("llmSelect")?.value || "Azure",
+                history: frameworkChatHistory.slice(-10),
+            }),
+        });
+        const data = await resp.json();
+        typing?.remove();
+
+        if (!resp.ok || data.error) {
+            appendFrameworkChatBubble("error", data.error || "Framework chat failed.");
+            return;
+        }
+
+        appendFrameworkChatBubble("assistant", data.answer || "");
+        frameworkChatHistory.push({ role: "assistant", content: data.answer || "" });
+    } catch (err) {
+        typing?.remove();
+        console.error(err);
+        appendFrameworkChatBubble("error", "Could not reach the framework assistant.");
+    } finally {
+        if (sendBtn) sendBtn.disabled = false;
+        input?.focus();
+    }
 }
 
 // --- Framework change review ---
@@ -1907,6 +2410,7 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById("txtStoryID")?.addEventListener("input", searchStory);
   loadFrameworkStatus();
   previewDiscoveredPaths();
+  runAutomaticClientSshSetup({ silent: true });
   loadContextPromptFromStorage();
   document.getElementById("txtcontext")?.addEventListener("input", updateContextCharCounts);
   document.getElementById("txtPrompt")?.addEventListener("input", updateContextCharCounts);
@@ -1914,6 +2418,11 @@ document.addEventListener('DOMContentLoaded', () => {
   const impactJql = document.getElementById("impact-jql-query");
   if (impactJql) {
     impactJql.addEventListener("input", () => { impactJql.dataset.userEdited = "1"; });
+  }
+
+  const coverageJql = document.getElementById("coverage-jql-query");
+  if (coverageJql) {
+    coverageJql.addEventListener("input", () => { coverageJql.dataset.userEdited = "1"; });
   }
 
   const editableDiv = document.getElementById('editableDiv');

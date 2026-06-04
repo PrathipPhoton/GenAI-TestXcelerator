@@ -1,3 +1,4 @@
+# Python dependencies (pip install -r requirements.txt)
 Flask
 requests
 pandas
@@ -9,9 +10,31 @@ langchain
 openai
 langchain-community
 langchain-openai
-langchain-openai
-langchain-google-genai
 langchain-core
 langchain-text-splitters
 javalang
 
+# ---------------------------------------------------------------------------
+# Framework Hub — SSH mount system prerequisites (NOT pip packages)
+# ---------------------------------------------------------------------------
+# Required on SERVER only when auto-mounting a Mac/Windows framework path via SSH.
+# NOT required for local dev when your framework folder exists on the same machine.
+#
+# Install (choose one):
+#   bash scripts/install_framework_system_deps.sh
+#
+# Linux (Debian/Ubuntu):
+#   sudo apt-get install -y sshfs fuse3 openssh-client
+#
+# macOS (if this Mac mounts another machine's folder):
+#   brew install --cask macfuse && brew install gromgit/fuse/sshfs-mac
+#
+# Windows (app on same PC as repo): use C:\path directly — no SSHFS needed.
+# Windows (mount host): WinFsp + SSHFS-Win — see scripts/install_framework_system_deps.sh
+#
+# Verify:  python -c "from FrameworkProfile.runtime_deps import framework_mount_dependency_status; print(framework_mount_dependency_status())"
+#
+# Automatic SSH setup (no manual setup_client_ssh.py command):
+#   Mac one-time (from repo root): bash install_mac_local_agent.sh
+#   Or run locally: python app.py  (starts agent on http://127.0.0.1:5099)
+#   Browser auto-runs setup on page load / Save settings / Framework Sync.

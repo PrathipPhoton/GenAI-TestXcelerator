@@ -134,7 +134,7 @@ def discover_framework_paths(repo_path: str, framework_type: str = "cucumber-jav
 def enrich_profile_from_repo(profile: dict) -> dict:
     """Merge auto-discovered paths into profile when repo path is configured."""
     repo_path = (profile.get("repoPath") or "").strip()
-    if not repo_path:
+    if not repo_path or not os.path.isdir(repo_path):
         return profile
 
     discovered = discover_framework_paths(repo_path, profile.get("frameworkType", "cucumber-java-selenium"))

@@ -4,8 +4,14 @@ import re
 from typing import Any
 
 import javalang
+from javalang import parser as javalang_parser
+from javalang import tokenizer as javalang_tokenizer
 
 CUCUMBER_ANNOTATIONS = frozenset({"Given", "When", "Then", "And", "But"})
+_CUCUMBER_STEP_RE = re.compile(
+    r'@(?P<ann>Given|When|Then|And|But)\s*\(\s*"([^"]*)"\s*\)',
+    re.MULTILINE,
+)
 
 
 def _annotation_value(annotation) -> str | None:
@@ -31,17 +37,49 @@ def _method_params(method) -> list[str]:
     return params
 
 
+def _parse_cucumber_steps_regex(content: str) -> list[dict]:
+    """Best-effort step extraction when the Java parser cannot read a file."""
+    steps = []
+    for match in _CUCUMBER_STEP_RE.finditer(content):
+        ann = match.group(1)
+        pattern = match.group(2)
+        if not pattern:
+            continue
+        steps.append({
+            "annotation": ann,
+            "pattern": pattern,
+            "methodName": "",
+            "parameters": [],
+            "signature": f"@{ann}(\"{pattern}\")",
+        })
+    return steps
+
+
 def parse_java_source(content: str, rel_path: str = "") -> dict[str, Any]:
     """
     Parse Java source into classes, Cucumber steps, and public methods.
 
     Returns a dict with package, imports, classes (each with methods and cucumberSteps).
-    On syntax error returns {"error": ..., "file": rel_path}.
+    On syntax/lexer error returns partial regex-extracted steps when possible.
     """
     try:
         tree = javalang.parse.parse(content)
-    except javalang.parser.JavaSyntaxError as exc:
-        return {"file": rel_path, "error": str(exc), "classes": []}
+    except (
+        javalang_parser.JavaSyntaxError,
+        javalang_tokenizer.LexerError,
+        ValueError,
+        TypeError,
+    ) as exc:
+        fallback_steps = _parse_cucumber_steps_regex(content)
+        result = {"file": rel_path, "error": str(exc), "classes": []}
+        if fallback_steps:
+            result["classes"] = [{
+                "name": "",
+                "methods": [],
+                "cucumberSteps": fallback_steps,
+            }]
+            result["parseFallback"] = "regex"
+        return result
 
     package = tree.package.name if tree.package else ""
     imports = [imp.path for imp in (tree.imports or [])]

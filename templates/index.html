@@ -57,6 +57,9 @@
                 <button type="button" id="tab-btn-impact" class="app-nav-tab" onclick="switchAppTab('impact')">
                     <i class="bi bi-graph-up-arrow"></i> Impact Analysis
                 </button>
+                <button type="button" id="tab-btn-coverage" class="app-nav-tab" onclick="switchAppTab('coverage')">
+                    <i class="bi bi-ui-checks-grid"></i> Coverage Analysis
+                </button>
             </nav>
 
             <!-- ========== TAB: Test Generation ========== -->
@@ -214,6 +217,120 @@
                         <li>Use <strong>Review Changes</strong> to see diffs per file</li>
                         <li>Apply locally or export via GitHub</li>
                     </ol>
+                </section>
+
+                <!-- Framework Assistant — floating bottom-right (Framework Hub only) -->
+                <div id="frameworkChatWidget" class="framework-chat-widget">
+                    <div id="frameworkChatPanel" class="framework-chat-panel" hidden aria-label="Framework Assistant chat">
+                        <div class="framework-chat-panel-header">
+                            <div>
+                                <strong class="framework-chat-panel-title">Framework Assistant</strong>
+                                <p class="framework-chat-panel-sub">Ask about features, steps, and page objects</p>
+                            </div>
+                            <button type="button" class="framework-chat-close" onclick="toggleFrameworkChatPanel(false)" aria-label="Close chat">
+                                <i class="bi bi-x-lg"></i>
+                            </button>
+                        </div>
+                        <div id="frameworkChatMessages" class="framework-chat-messages" aria-live="polite">
+                            <div class="framework-chat-welcome">
+                                <p>Try asking:</p>
+                                <div class="framework-chat-suggestions">
+                                    <button type="button" class="framework-chat-chip" onclick="askFrameworkChatSuggestion(this)">Which feature files cover login?</button>
+                                    <button type="button" class="framework-chat-chip" onclick="askFrameworkChatSuggestion(this)">List step definitions for cart checkout</button>
+                                    <button type="button" class="framework-chat-chip" onclick="askFrameworkChatSuggestion(this)">What page objects exist for PDP?</button>
+                                    <button type="button" class="framework-chat-chip" onclick="askFrameworkChatSuggestion(this)">Summarize indexed framework stats</button>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="framework-chat-input-row">
+                            <textarea id="frameworkChatInput" class="framework-chat-input" rows="2"
+                                placeholder="Ask about your automation framework…"
+                                onkeydown="frameworkChatInputKeydown(event)"></textarea>
+                            <button type="button" class="btn-primary-action framework-chat-send" id="btnFrameworkChatSend" onclick="sendFrameworkChatMessage()">
+                                <i class="bi bi-send"></i>
+                            </button>
+                        </div>
+                    </div>
+                    <button type="button" id="frameworkChatToggle" class="framework-chat-fab" onclick="toggleFrameworkChatPanel()" aria-expanded="false" aria-controls="frameworkChatPanel">
+                        <i class="bi bi-chat-dots-fill"></i>
+                        <span>Framework Assistant</span>
+                    </button>
+                </div>
+            </div>
+
+            <!-- ========== TAB: Coverage Analysis ========== -->
+            <div id="tab-panel-coverage" class="app-tab-panel">
+                <section class="toolbar-card coverage-page-card">
+                    <h3 class="page-section-title">Test Coverage Analysis</h3>
+                    <p class="page-section-desc">
+                        Fetches user stories from Jira, resolves test cases linked to each story (issuelinks and subtasks),
+                        maps automation scenarios from your synced framework, and highlights gaps.
+                    </p>
+
+                    <div class="coverage-form">
+                        <div class="impact-jql-row">
+                            <label for="coverage-jql-query" class="field-label">User stories JQL</label>
+                            <input type="text" id="coverage-jql-query" class="settings-input impact-jql-input"
+                                placeholder="Uses project JQL from Settings…">
+                            <small id="coverage-story-count" class="impact-story-count"></small>
+                        </div>
+
+                        <div id="coverageSummaryPanel" class="coverage-summary-panel" hidden>
+                            <div class="coverage-stat-grid" id="coverageStatGrid"></div>
+                        </div>
+
+                        <div id="coverageProgressPanel" class="generation-progress-panel impact-progress-panel" hidden>
+                            <div class="generation-progress-header">
+                                <span id="coverageProgressLabel" class="generation-progress-label">
+                                    <i class="bi bi-ui-checks"></i> Analysing…
+                                </span>
+                            </div>
+                            <div class="generation-progress-track" role="progressbar">
+                                <div id="coverageProgressBar" class="generation-progress-fill"></div>
+                            </div>
+                            <p id="coverageProgressDetail" class="generation-progress-story"></p>
+                        </div>
+
+                        <div class="coverage-tables-wrap" id="coverageTablesWrap" hidden>
+                            <h4 class="coverage-section-title">Story mapping</h4>
+                            <div class="coverage-table-scroll">
+                                <table class="coverage-table" id="coverageMapTable">
+                                    <thead>
+                                        <tr>
+                                            <th>Story</th>
+                                            <th>Jira tests</th>
+                                            <th>Automation</th>
+                                            <th>Status</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody id="coverageMapBody"></tbody>
+                                </table>
+                            </div>
+
+                            <h4 class="coverage-section-title coverage-gap-title">Missing Jira test cases</h4>
+                            <ul id="coverageMissingJiraList" class="coverage-gap-list"></ul>
+
+                            <h4 class="coverage-section-title coverage-gap-title">Missing automation</h4>
+                            <ul id="coverageMissingAutoList" class="coverage-gap-list"></ul>
+
+                            <h4 class="coverage-section-title coverage-gap-title">Orphan automation (not mapped to JQL stories)</h4>
+                            <ul id="coverageOrphanList" class="coverage-gap-list"></ul>
+                        </div>
+
+                        <label for="coverage-report-text" class="field-label">Full report</label>
+                        <textarea id="coverage-report-text" class="textarea-box impact-result-box" readonly
+                            placeholder="Run analysis to see the coverage report…"></textarea>
+
+                        <div class="toolbar-actions impact-actions">
+                            <button type="button" class="button btn-secondary-action" onclick="loadCoveragePreview()">
+                                <i class="bi bi-arrow-repeat"></i> Refresh JQL
+                            </button>
+                            <button type="button" class="button btn-primary-action" id="btnCoverageAnalyse"
+                                onclick="runCoverageAnalysis()">
+                                <i class="bi bi-ui-checks"></i> Run Coverage Analysis
+                            </button>
+                        </div>
+                    </div>
                 </section>
             </div>
 
@@ -519,6 +636,13 @@
                                 Reuse existing step definitions
                             </label>
                         </div>
+                        <div class="settings-field">
+                            <label class="settings-checkbox">
+                                <input type="checkbox" id="framework_use_deployed_index" name="framework_use_deployed_index"
+                                    {% if project_data.get('framework', {}).get('useDeployedIndex') %}checked{% endif %}>
+                                Use index from local machine (no repo on server)
+                            </label>
+                        </div>
                     </div>
                     <div class="settings-field settings-field-full">
                         <label for="framework_type" class="settings-label">Framework Type</label>
@@ -533,12 +657,50 @@
                         </div>
                     </div>
                     <div class="settings-field settings-field-full">
-                        <label for="framework_repo_path" class="settings-label">Framework Repo Path (local)</label>
+                        <label for="framework_repo_path" class="settings-label">Local framework path (Mac or Windows)</label>
                         <input type="text" id="framework_repo_path" name="framework_repo_path" class="settings-input"
-                            value="{{ project_data.get('framework', {}).get('repoPath', '') }}"
-                            placeholder="/path/to/client/automation-repo"
+                            value="{{ project_data.get('framework', {}).get('localRepoPath') or project_data.get('framework', {}).get('repoPath', '') }}"
+                            placeholder="/Users/you/web-automation-test or C:\Automation\web-automation-test"
                             onblur="previewDiscoveredPaths()">
+                        <small class="settings-hint">Same path you use on your machine. On the server the app mounts it automatically via SSH (below). Works locally without SSH when the folder exists on this computer.</small>
                         <small id="frameworkDiscoveredInfo" class="settings-hint framework-discovered-info"></small>
+                    </div>
+                    {% set rm = project_data.get('framework', {}).get('remoteMount', {}) %}
+                    <div class="settings-grid settings-grid-2">
+                        <div class="settings-field settings-field-full">
+                            <label class="settings-checkbox">
+                                <input type="checkbox" id="framework_auto_mount" name="framework_auto_mount"
+                                    {% if rm.get('enabled', True) %}checked{% endif %}>
+                                Auto-mount local path on server via SSH (SSHFS)
+                            </label>
+                        </div>
+                        <div class="settings-field">
+                            <label for="framework_ssh_host" class="settings-label">SSH host (your Mac/PC)</label>
+                            <input type="text" id="framework_ssh_host" class="settings-input"
+                                value="{{ rm.get('sshHost', '') }}" placeholder="192.168.1.10 or dev-mac.tailnet-name">
+                        </div>
+                        <div class="settings-field">
+                            <label for="framework_ssh_user" class="settings-label">SSH user</label>
+                            <input type="text" id="framework_ssh_user" class="settings-input"
+                                value="{{ rm.get('sshUser', '') }}" placeholder="your-mac-username">
+                        </div>
+                        <div class="settings-field">
+                            <label for="framework_ssh_port" class="settings-label">SSH port</label>
+                            <input type="number" id="framework_ssh_port" class="settings-input" min="1" max="65535"
+                                value="{{ rm.get('sshPort', 22) }}">
+                        </div>
+                        <div class="settings-field settings-field-full">
+                            <label for="framework_ssh_key" class="settings-label">SSH private key (on server)</label>
+                            <input type="text" id="framework_ssh_key" class="settings-input"
+                                value="{{ rm.get('sshKeyPath', '') }}" placeholder="/home/app/.ssh/id_ed25519">
+                            <small class="settings-hint">Enable Remote Login (Mac) or OpenSSH (Windows). Env: GENAI_QE_SSH_HOST, GENAI_QE_SSH_USER, GENAI_QE_SSH_KEY_PATH.</small>
+                        </div>
+                        <div class="settings-field settings-field-full framework-ssh-setup-row">
+                            <button type="button" class="btn-secondary-action framework-ssh-setup-btn" onclick="autoSetupClientSsh()">
+                                Auto-setup SSH from this computer
+                            </button>
+                            <small id="frameworkSshSetupHint" class="settings-hint"></small>
+                        </div>
                     </div>
                     <div class="settings-field settings-field-full">
                         <label for="framework_custom_context" class="settings-label">Client-specific AI Instructions</label>
@@ -608,7 +770,7 @@
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.2.3/dist/js/bootstrap.bundle.min.js"
         integrity="sha384-kenU1KFdBIe4zVF0s0G1M5b4hcpxyD9F7jL+jjXkk+Q2h455rYXK/7HAuoJl+0I4"
         crossorigin="anonymous"></script>
-    <script src="{{ url_for('static', filename='script.js') }}?v=20260604t"></script>
+    <script src="{{ url_for('static', filename='script.js') }}?v=20260605d"></script>
 
 </body>
 

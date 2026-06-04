@@ -59,13 +59,26 @@ class FrameworkIndexer:
         """Sanitize project name for use as a filesystem directory."""
         return re.sub(r'[^\w\-]', '_', name)
 
+    def _repo_available(self) -> bool:
+        repo_path = self.profile.get("repoPath", "").strip()
+        return bool(repo_path) and os.path.isdir(repo_path)
+
     def sync(self, quick: bool = False, project_settings: dict | None = None) -> dict:
         """Scan the repo and persist a JSON index; quick mode limits the walk to framework roots."""
         repo_path = self.profile.get("repoPath", "").strip()
-        if not repo_path:
+        if not repo_path and not self.profile.get("indexOnly"):
             raise ValueError("Framework repo path is not configured.")
-        if not os.path.isdir(repo_path):
-            raise ValueError(f"Framework repo path does not exist: {repo_path}")
+        if not self._repo_available():
+            existing = self.load_index()
+            if self.profile.get("indexOnly") and existing:
+                from FrameworkProfile.profile_loader import index_only_sync_message
+                stats = self.get_stats()
+                stats["indexOnly"] = True
+                stats["indexSource"] = "deployed"
+                stats["message"] = index_only_sync_message(self.project_name)
+                return {"index": existing, "stats": stats}
+            from FrameworkProfile.profile_loader import framework_sync_blocked_message
+            raise ValueError(framework_sync_blocked_message(self.profile, self.project_name))
 
         index = {
             "project": self.project_name,
@@ -169,8 +182,19 @@ class FrameworkIndexer:
                 stale = True
 
         if not index or stale:
+            if self._repo_available():
+                return self.sync(quick=True)
+            if index and self.profile.get("indexOnly"):
+                stats = self.get_stats()
+                stats["indexOnly"] = True
+                stats["indexSource"] = "deployed"
+                return {"index": index, "stats": stats}
             return self.sync(quick=True)
-        return {"index": index, "stats": self.get_stats()}
+        stats = self.get_stats()
+        if self.profile.get("indexOnly") and not self._repo_available():
+            stats["indexOnly"] = True
+            stats["indexSource"] = "deployed"
+        return {"index": index, "stats": stats}
 
     def load_index(self) -> dict | None:
         """Load the persisted index JSON, or None if not yet synced."""
@@ -238,9 +262,16 @@ class FrameworkIndexer:
         if ext_step != ".java":
             return {"steps": [], "pageObjects": [], "parseErrors": []}
 
-        ast_entries = parse_java_files_from_index(
-            repo_path, step_definitions, page_objects, ext_step
-        )
+        try:
+            ast_entries = parse_java_files_from_index(
+                repo_path, step_definitions, page_objects, ext_step
+            )
+        except Exception as exc:
+            return {
+                "steps": [],
+                "pageObjects": [],
+                "parseErrors": [{"file": "", "error": f"AST registry failed: {exc}"}],
+            }
         parse_errors = [
             {"file": e.get("file"), "error": e.get("error")}
             for e in ast_entries if e.get("error")

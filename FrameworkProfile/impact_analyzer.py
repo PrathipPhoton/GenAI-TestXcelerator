@@ -393,7 +393,7 @@ def parse_impact_json(raw: str) -> dict:
 
 def load_framework_index_for_project(project_name: str, settings: dict) -> dict | None:
     """Load framework index if framework integration is enabled."""
-    profile = load_framework_profile(settings)
+    profile = load_framework_profile(settings, project_name)
     if not profile.get("enabled"):
         return None
     indexer = FrameworkIndexer(project_name, profile)
