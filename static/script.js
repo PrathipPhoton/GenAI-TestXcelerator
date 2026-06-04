@@ -1655,6 +1655,7 @@ function renderChangesPreview(plan) {
         headerMain.innerHTML = `
             <span class="change-action-badge ${change.action}">${change.action}</span>
             <span class="change-file-path">${escapeHtml(change.path)}</span>
+            ${change.mergeReason ? `<span class="change-merge-reason" title="${escapeHtml(change.mergeReason)}">↳ ${escapeHtml(change.mergeReason)}</span>` : ""}
             <span class="change-file-stats">
                 <span class="stat-add">+${change.linesAdded || 0}</span>
                 <span> / </span>

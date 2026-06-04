@@ -9,13 +9,14 @@ from FrameworkProfile.indexer import FrameworkIndexer
 class FrameworkRuntime:
     """Loaded index + RAG vectors for one project (reuse across stories)."""
 
-    def __init__(self, project_name: str, profile: dict):
+    def __init__(self, project_name: str, profile: dict, project_settings: dict | None = None):
         self.project_name = project_name
         self.profile = profile
-        self.builder = FrameworkContextBuilder(project_name, profile)
+        self.project_settings = project_settings or {}
+        self.builder = FrameworkContextBuilder(project_name, profile, project_settings)
         indexer = FrameworkIndexer(project_name, profile)
         self.index = indexer.load_index()
-        self.rag = indexer.get_rag_store()
+        self.rag = indexer.get_rag_store(self.project_settings)
 
     def build_context(self, user_story_text: str) -> str:
         """Build LLM context using cached index/RAG (story-specific retrieval only)."""
@@ -28,12 +29,14 @@ _runtime_by_project: dict[str, FrameworkRuntime] = {}
 _runtime_lock = threading.Lock()
 
 
-def get_framework_runtime(project_name: str, profile: dict) -> FrameworkRuntime:
+def get_framework_runtime(
+    project_name: str, profile: dict, project_settings: dict | None = None
+) -> FrameworkRuntime:
     """Return cached runtime for a project, loading index/RAG once per process."""
     with _runtime_lock:
         cached = _runtime_by_project.get(project_name)
         if cached is None:
-            cached = FrameworkRuntime(project_name, profile)
+            cached = FrameworkRuntime(project_name, profile, project_settings)
             _runtime_by_project[project_name] = cached
         return cached
 

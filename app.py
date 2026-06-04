@@ -143,7 +143,7 @@ def build_framework_context(project_name: str, user_story_text: str) -> str:
         profile = load_framework_profile(settings)
         if not profile.get("enabled"):
             return ""
-        runtime = get_framework_runtime(project_name, profile)
+        runtime = get_framework_runtime(project_name, profile, settings)
         return runtime.build_context(user_story_text)
     except Exception:
         return ""
@@ -781,7 +781,11 @@ def _generation_batch_worker(job_id: str, story_labels: list, gen_kwargs: dict):
 
     if gen_kwargs.get("profile", {}).get("enabled"):
         try:
-            get_framework_runtime(gen_kwargs["project_name"], gen_kwargs["profile"])
+            get_framework_runtime(
+                gen_kwargs["project_name"],
+                gen_kwargs["profile"],
+                gen_kwargs["settings"],
+            )
         except Exception:
             pass
 
@@ -1116,11 +1120,13 @@ def framework_status():
         profile = load_framework_profile(settings)
         indexer = FrameworkIndexer(project_name, profile)
         stats = indexer.get_stats()
+        rag = indexer.get_rag_store(settings)
         return jsonify({
             "enabled": profile.get("enabled", False),
             "frameworkType": profile.get("frameworkType"),
             "repoPath": profile.get("repoPath"),
             **stats,
+            **rag.stats(),
         })
     except Exception as e:
         return jsonify({"error": str(e)}), 500
@@ -1143,13 +1149,14 @@ def framework_rag_search():
         settings = load_project_settings(project_name)
         profile = load_framework_profile(settings)
         indexer = FrameworkIndexer(project_name, profile)
-        rag = indexer.get_rag_store()
-        results = rag.search(query, top_k=top_k)
+        rag = indexer.get_rag_store(settings)
+        results = rag.search(query, top_k=top_k, project_settings=settings)
         return jsonify({
             "query": query,
             "count": len(results),
             "results": results,
             "totalChunks": rag.chunk_count,
+            **rag.stats(),
         })
     except Exception as e:
         return jsonify({"error": str(e)}), 500
@@ -1170,7 +1177,7 @@ def framework_retrieval_summary():
     try:
         settings = load_project_settings(project_name)
         profile = load_framework_profile(settings)
-        builder = FrameworkContextBuilder(project_name, profile)
+        builder = FrameworkContextBuilder(project_name, profile, settings)
         summary = builder.get_retrieval_summary(story_text)
         return jsonify(summary)
     except Exception as e:
@@ -1201,7 +1208,7 @@ def framework_sync():
 
         indexer = FrameworkIndexer(project_name, profile)
         full_sync = bool(data.get("full_sync", False))
-        result = indexer.sync(quick=not full_sync)
+        result = indexer.sync(quick=not full_sync, project_settings=settings)
         stats = result["stats"]
         clear_framework_runtime(project_name)
 
@@ -1222,7 +1229,9 @@ def framework_sync():
                 f"{stats['pageObjectCount']} page objects, "
                 f"{stats['totalSteps']} steps, "
                 f"{stats.get('astStepCount', 0)} AST steps, "
-                f"{stats.get('ragChunkCount', 0)} RAG chunks."
+                f"{stats.get('ragChunkCount', 0)} RAG chunks "
+                f"({stats.get('ragSearchMode', 'tfidf')}"
+                f"{', ' + stats.get('ragEmbeddingModel', '') if stats.get('ragEmbeddingModel') else ''})."
             ),
             "stats": stats,
         })
@@ -1292,7 +1301,16 @@ def framework_preview_changes():
             return jsonify({"error": "Framework folder path is not configured."}), 400
 
         catalog = indexer.get_file_catalog()
-        planner = ChangePlanner(repo_path, profile, catalog)
+        framework_index = indexer.load_index()
+        rag = indexer.get_rag_store(settings)
+        planner = ChangePlanner(
+            repo_path,
+            profile,
+            catalog,
+            framework_index=framework_index,
+            rag_store=rag,
+            project_settings=settings,
+        )
         plan = planner.plan_changes(content, story_hint)
 
         for change in plan.get("changes", []):
@@ -1721,7 +1739,7 @@ def analyze():
     rag_store = None
     if framework_index:
         profile = load_framework_profile(settings)
-        rag_store = FrameworkIndexer(project_name, profile).get_rag_store()
+        rag_store = FrameworkIndexer(project_name, profile).get_rag_store(settings)
 
     test_map = match_test_cases_for_stories(
         pre_selected, framework_index, defect_text=defect, rag_store=rag_store,

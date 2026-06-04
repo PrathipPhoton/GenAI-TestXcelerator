@@ -58,7 +58,7 @@ class FrameworkIndexer:
         """Sanitize project name for use as a filesystem directory."""
         return re.sub(r'[^\w\-]', '_', name)
 
-    def sync(self, quick: bool = False) -> dict:
+    def sync(self, quick: bool = False, project_settings: dict | None = None) -> dict:
         """Scan the repo and persist a JSON index; quick mode limits the walk to framework roots."""
         repo_path = self.profile.get("repoPath", "").strip()
         if not repo_path:
@@ -111,9 +111,11 @@ class FrameworkIndexer:
         )
 
         rag = RAGStore(self.index_dir)
-        rag_count = rag.build_from_framework_index(index)
+        rag_count = rag.build_from_framework_index(index, project_settings)
         rag.save()
         index["ragChunkCount"] = rag_count
+        index["ragSearchMode"] = rag.search_mode
+        index["ragEmbeddingModel"] = rag.embedding_model
 
         self.index_dir.mkdir(parents=True, exist_ok=True)
         with open(self.index_file, "w", encoding="utf-8") as f:
@@ -129,6 +131,8 @@ class FrameworkIndexer:
             "astStepCount": len(index.get("astRegistry", {}).get("steps", [])),
             "astPageObjectCount": len(index.get("astRegistry", {}).get("pageObjects", [])),
             "ragChunkCount": index.get("ragChunkCount", 0),
+            "ragSearchMode": index.get("ragSearchMode", "tfidf"),
+            "ragEmbeddingModel": index.get("ragEmbeddingModel", ""),
             "syncedAt": index["syncedAt"],
             "quickSync": quick,
         }
@@ -186,15 +190,20 @@ class FrameworkIndexer:
             "astStepCount": len(index.get("astRegistry", {}).get("steps", [])),
             "astPageObjectCount": len(index.get("astRegistry", {}).get("pageObjects", [])),
             "ragChunkCount": index.get("ragChunkCount", 0),
+            "ragSearchMode": index.get("ragSearchMode", "tfidf"),
+            "ragEmbeddingModel": index.get("ragEmbeddingModel", ""),
         }
 
-    def get_rag_store(self) -> RAGStore:
+    def get_rag_store(self, project_settings: dict | None = None) -> RAGStore:
         """Load the persisted RAG vector store for this project."""
         rag = RAGStore(self.index_dir)
         if not rag.load():
             index = self.load_index()
             if index:
-                rag.build_from_framework_index(index)
+                rag.build_from_framework_index(index, project_settings)
+                rag.save()
+        elif project_settings:
+            if rag.ensure_embeddings(project_settings):
                 rag.save()
         return rag
 

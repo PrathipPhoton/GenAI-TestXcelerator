@@ -21,10 +21,11 @@ class FrameworkContextBuilder:
     STEPDEF_PREVIEW = 500
     PAGE_PREVIEW = 400
 
-    def __init__(self, project_name: str, framework_profile: dict):
+    def __init__(self, project_name: str, framework_profile: dict, project_settings: dict | None = None):
         """Initialize builder for a project and its framework profile."""
         self.project_name = project_name
         self.profile = framework_profile
+        self.project_settings = project_settings or {}
         self.indexer = FrameworkIndexer(project_name, framework_profile)
         self.template = get_template(framework_profile.get("frameworkType", "custom"))
 
@@ -70,7 +71,7 @@ class FrameworkContextBuilder:
         if not rag or rag.chunk_count == 0:
             return ""
 
-        hits = rag.search(user_story_text, top_k=self.MAX_RAG_RESULTS)
+        hits = rag.search(user_story_text, top_k=self.MAX_RAG_RESULTS, project_settings=self.project_settings)
         if not hits:
             return ""
 
@@ -109,8 +110,12 @@ class FrameworkContextBuilder:
         if not index:
             return {"ragHits": 0, "astMatches": 0, "totalStepsInRegistry": 0}
 
-        rag = self.indexer.get_rag_store()
-        rag_hits = rag.search(user_story_text, top_k=self.MAX_RAG_RESULTS)
+        rag = self.indexer.get_rag_store(self.project_settings)
+        rag_hits = rag.search(
+            user_story_text,
+            top_k=self.MAX_RAG_RESULTS,
+            project_settings=self.project_settings,
+        )
         step_registry = index.get("astRegistry", {}).get("steps", [])
         ast_matches = match_steps_to_story(user_story_text, step_registry, self.MAX_AST_STEPS)
 
