@@ -41,7 +41,12 @@ class ChangePlanner:
         self.rag_store = rag_store
         self.project_settings = project_settings
 
-    def plan_changes(self, generated_content: str, story_hint: str = "") -> dict:
+    def plan_changes(
+        self,
+        generated_content: str,
+        story_hint: str = "",
+        target_overrides: dict | None = None,
+    ) -> dict:
         """Parse generated content and return a list of planned file changes."""
         parsed = parse_generated_content(generated_content)
         story_key = extract_story_key(story_hint or generated_content)
@@ -70,6 +75,10 @@ class ChangePlanner:
                 self.rag_store,
                 story_text=story_hint or generated_content,
             )
+            override_path = (target_overrides or {}).get(artifact_type, "").strip()
+            if override_path:
+                rel_path = override_path.replace("\\", "/")
+                merge_reason = "user_override"
             abs_path = os.path.join(self.repo_path, rel_path)
             existing = self._read_existing(rel_path)
             file_exists = framework_file_exists(

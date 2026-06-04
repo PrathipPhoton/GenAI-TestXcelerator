@@ -1,11 +1,10 @@
 """Apply accepted framework file changes to the local repository."""
 
 import os
-import threading
 from datetime import datetime, timezone
 
 from FrameworkProfile.history_store import HistoryStore
-from FrameworkProfile.indexer import FrameworkIndexer
+from FrameworkProfile.incremental_index import patch_index_background
 
 
 class ChangeApplier:
@@ -66,22 +65,27 @@ class ChangeApplier:
                 "appliedAt": datetime.now(timezone.utc).isoformat(),
             }
             change_id = self.history.record_change(record)
+            patched_paths = [a["path"] for a in applied]
 
-            def _reindex_background():
-                try:
-                    indexer = FrameworkIndexer(self.project_name, self.profile)
-                    indexer.sync(quick=True, project_settings=project_settings or {})
-                except Exception:
-                    pass
+            from FrameworkProfile.runtime_cache import clear_framework_runtime
 
-            threading.Thread(target=_reindex_background, daemon=True).start()
+            patch_index_background(
+                self.project_name,
+                self.profile,
+                patched_paths,
+                project_settings,
+                clear_runtime=clear_framework_runtime,
+            )
 
             return {
                 "success": len(errors) == 0,
                 "applied": applied,
                 "errors": errors,
                 "changeId": change_id,
-                "message": f"Applied {len(applied)} file(s) to framework. Index refresh runs in background.",
+                "message": (
+                    f"Applied {len(applied)} file(s). "
+                    f"Incremental index update for {len(patched_paths)} file(s) in background."
+                ),
             }
 
         return {

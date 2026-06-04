@@ -23,6 +23,7 @@ def resolve_story_targets(
     catalog: dict | None,
     framework_index: dict | None,
     rag_store=None,
+    target_overrides: dict | None = None,
 ) -> dict[str, dict]:
     """Predict target files to update before LLM generates code."""
     targets = {}
@@ -42,6 +43,19 @@ def resolve_story_targets(
             "reason": reason,
             "exists": exists,
         }
+
+    if target_overrides:
+        for artifact_type, override_path in target_overrides.items():
+            override_path = (override_path or "").replace("\\", "/").strip()
+            if not override_path or artifact_type not in targets:
+                continue
+            targets[artifact_type] = {
+                "path": override_path,
+                "reason": "user_override",
+                "exists": _path_exists_in_framework(
+                    override_path, artifact_type, catalog, framework_index
+                ),
+            }
     return targets
 
 
@@ -53,6 +67,7 @@ def build_reuse_plan(
     rag_store=None,
     catalog: dict | None = None,
     repo_path: str | None = None,
+    target_overrides: dict | None = None,
 ) -> dict:
     """Analyze story against indexed framework and return reuse vs create guidance."""
     plan = {
@@ -73,7 +88,7 @@ def build_reuse_plan(
         return plan
 
     plan["targets"] = resolve_story_targets(
-        story_key, story_text, profile, catalog, framework_index, rag_store
+        story_key, story_text, profile, catalog, framework_index, rag_store, target_overrides
     )
 
     step_registry = framework_index.get("astRegistry", {}).get("steps", [])

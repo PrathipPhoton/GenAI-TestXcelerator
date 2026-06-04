@@ -20,7 +20,9 @@ class FrameworkRuntime:
         self.rag = indexer.get_rag_store(self.project_settings)
         self.knowledge_graph = indexer.get_knowledge_graph()
 
-    def build_context(self, user_story_text: str, story_key: str = "") -> str:
+    def build_context(
+        self, user_story_text: str, story_key: str = "", target_overrides: dict | None = None
+    ) -> str:
         """Build LLM context using cached index/RAG (story-specific retrieval only)."""
         catalog = {}
         try:
@@ -34,6 +36,7 @@ class FrameworkRuntime:
             catalog=catalog,
             story_key=story_key,
             knowledge_graph=self.knowledge_graph,
+            target_overrides=target_overrides,
         )
 
 

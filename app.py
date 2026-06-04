@@ -136,7 +136,12 @@ def ensure_framework_indexed(project_name: str) -> dict:
     return profile
 
 
-def build_framework_context(project_name: str, user_story_text: str, story_key: str = "") -> str:
+def build_framework_context(
+    project_name: str,
+    user_story_text: str,
+    story_key: str = "",
+    target_overrides: dict | None = None,
+) -> str:
     """Build LLM context string from indexed framework artifacts (uses cached index/RAG)."""
     try:
         settings = load_project_settings(project_name)
@@ -153,7 +158,9 @@ def build_framework_context(project_name: str, user_story_text: str, story_key: 
         if not story_key:
             match = re.search(r"([A-Z][A-Z0-9]+-\d+)", user_story_text or "")
             story_key = match.group(1).upper() if match else ""
-        return runtime.build_context(user_story_text, story_key=story_key)
+        return runtime.build_context(
+            user_story_text, story_key=story_key, target_overrides=target_overrides
+        )
     except Exception:
         return ""
 
@@ -597,11 +604,13 @@ def fetch_stories():
 
 def _generate_story_from_text(
     project_name, model_provider, settings, profile, story_text,
-    scenario, code, context, prompt, llm=None,
+    scenario, code, context, prompt, llm=None, target_overrides=None,
 ) -> str:
     """Run LLM generation for story text already loaded in the UI."""
     story_key = _extract_jira_key(story_text)
-    framework_context = build_framework_context(project_name, story_text, story_key=story_key)
+    framework_context = build_framework_context(
+        project_name, story_text, story_key=story_key, target_overrides=target_overrides
+    )
     sys_content, human_content = validate_CheckBox(
         scenario, code, story_text, context, prompt,
         framework_context, framework_profile=profile,
@@ -614,7 +623,7 @@ def _generate_story_from_text(
 
 def _generate_story_from_label(
     project_name, model_provider, settings, profile, story_label,
-    scenario, code, context, prompt, llm=None,
+    scenario, code, context, prompt, llm=None, target_overrides=None,
 ) -> tuple[str, str, str]:
     """Fetch a Jira issue by label and generate test content.
 
@@ -645,7 +654,7 @@ def _generate_story_from_label(
 
     cleaned = _generate_story_from_text(
         project_name, model_provider, settings, profile, story_text,
-        scenario, code, context, prompt, llm=llm,
+        scenario, code, context, prompt, llm=llm, target_overrides=target_overrides,
     )
     block = f"\n=== {story_key}: {summary} ===\n{cleaned}\n------------------End---------------------\n"
     return block, story_key, summary
@@ -682,9 +691,10 @@ def generate_scenarios():
 
     try:
         global genAIResponse
+        target_overrides = data.get('target_overrides') or {}
         genAIResponse = _generate_story_from_text(
             project_name, model_provider, settings, profile, story_text,
-            scenario, code, context, prompt, llm=llm,
+            scenario, code, context, prompt, llm=llm, target_overrides=target_overrides,
         )
         if not genAIResponse.strip():
             return jsonify({
@@ -711,6 +721,7 @@ def generate_one_story():
     model_provider = data.get('model_provider')
     reset = _normalize_bool(data.get('reset', False))
     skip_global_update = _normalize_bool(data.get('skip_global_update', False))
+    target_overrides = data.get('target_overrides') or {}
 
     if not story_label:
         return jsonify({"error": "Error", "message": "No story specified."}), 400
@@ -731,7 +742,7 @@ def generate_one_story():
     try:
         block, story_key, summary = _generate_story_from_label(
             project_name, model_provider, settings, profile, story_label,
-            scenario, code, context, prompt, llm=llm,
+            scenario, code, context, prompt, llm=llm, target_overrides=target_overrides,
         )
         if not block.strip():
             return jsonify({
@@ -1233,12 +1244,19 @@ def framework_retrieval_summary():
             if match:
                 story_key = match.group(1).upper()
             from FrameworkProfile.reuse_analyzer import build_reuse_plan
-            plan = build_reuse_plan(story_text, story_key, profile, index, rag, catalog)
+            overrides = data.get("target_overrides") or {}
+            plan = build_reuse_plan(
+                story_text, story_key, profile, index, rag, catalog,
+                target_overrides=overrides,
+            )
             summary["reuseTargets"] = plan.get("targets", {})
             summary["existingStepsToReuse"] = len(plan.get("existingSteps", []))
+            summary["existingSteps"] = plan.get("existingSteps", [])[:15]
+            summary["existingPageObjects"] = plan.get("existingPageObjects", [])[:5]
             summary["targetFiles"] = [
                 t.get("path") for t in plan.get("targets", {}).values() if t.get("path")
             ]
+            summary["reuseEnabled"] = plan.get("reuseEnabled", False)
             kg = indexer.get_knowledge_graph()
             if kg and kg.graph:
                 from FrameworkProfile.knowledge_graph import format_knowledge_graph_for_llm
@@ -1248,6 +1266,27 @@ def framework_retrieval_summary():
                     kg.graph, story_text, max_paths=5
                 )[:2000]
         return jsonify(summary)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route('/framework/target-candidates', methods=['GET'])
+def framework_target_candidates():
+    """List indexed framework files for target path override dropdowns."""
+    project_name = request.args.get("project_name")
+    artifact_type = (request.args.get("artifact_type") or "").strip()
+
+    if not project_name:
+        return jsonify({"error": "Project name is required"}), 400
+    if artifact_type not in ("feature", "stepDef", "pageObject"):
+        return jsonify({"error": "artifact_type must be feature, stepDef, or pageObject"}), 400
+
+    try:
+        settings = load_project_settings(project_name)
+        profile = load_framework_profile(settings)
+        indexer = FrameworkIndexer(project_name, profile)
+        candidates = indexer.list_target_candidates(artifact_type)
+        return jsonify({"artifactType": artifact_type, "candidates": candidates})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -1354,6 +1393,7 @@ def framework_preview_changes():
     project_name = data.get('project_name')
     content = data.get('content', '')
     story_hint = data.get('story_hint', '')
+    target_overrides = data.get('target_overrides') or {}
 
     if not project_name:
         return jsonify({"error": "Project name is required"}), 400
@@ -1379,7 +1419,7 @@ def framework_preview_changes():
             rag_store=rag,
             project_settings=settings,
         )
-        plan = planner.plan_changes(content, story_hint)
+        plan = planner.plan_changes(content, story_hint, target_overrides=target_overrides)
 
         for change in plan.get("changes", []):
             change.pop("existingContent", None)

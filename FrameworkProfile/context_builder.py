@@ -47,6 +47,7 @@ class FrameworkContextBuilder:
         self, user_story_text: str, index: dict | None, rag: RAGStore | None,
         catalog: dict | None = None, story_key: str = "",
         knowledge_graph: KnowledgeGraphStore | None = None,
+        target_overrides: dict | None = None,
     ) -> str:
         """Build context using pre-loaded index/RAG (safe for parallel story generation)."""
         if not self.profile.get("enabled"):
@@ -66,6 +67,7 @@ class FrameworkContextBuilder:
                 rag,
                 catalog,
                 repo_path=self.profile.get("repoPath", ""),
+                target_overrides=target_overrides,
             )
             reuse_section = format_reuse_plan_for_llm(reuse_plan)
             if reuse_section:

@@ -311,6 +311,12 @@ class RAGStore:
             self.save()
         return self.has_embeddings
 
+    def rebuild_from_framework_index(
+        self, framework_index: dict, project_settings: dict | None = None
+    ) -> int:
+        """Replace all chunks from framework index (used after incremental file patch)."""
+        return self.build_from_framework_index(framework_index, project_settings)
+
     def stats(self) -> dict:
         """Summary for UI / sync status."""
         return {

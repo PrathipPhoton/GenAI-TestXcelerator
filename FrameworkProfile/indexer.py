@@ -251,6 +251,152 @@ class FrameworkIndexer:
             "parseErrors": parse_errors[:20],
         }
 
+    def list_target_candidates(self, artifact_type: str) -> list[dict]:
+        """Return indexed file paths for feature / stepDef / pageObject picker UI."""
+        index = self.load_index()
+        if not index:
+            return []
+
+        if artifact_type == "feature":
+            items = index.get("features", [])
+            return [
+                {"path": (i.get("file") or "").replace("\\", "/"), "label": i.get("file", "")}
+                for i in items if i.get("file")
+            ]
+        if artifact_type == "stepDef":
+            items = index.get("stepDefinitions", [])
+            return [
+                {
+                    "path": (i.get("file") or "").replace("\\", "/"),
+                    "label": f"{i.get('className', '')} — {i.get('file', '')}",
+                }
+                for i in items if i.get("file")
+            ]
+        if artifact_type == "pageObject":
+            items = index.get("pageObjects", [])
+            return [
+                {
+                    "path": (i.get("file") or "").replace("\\", "/"),
+                    "label": f"{i.get('className', '')} — {i.get('file', '')}",
+                }
+                for i in items if i.get("file")
+            ]
+        return []
+
+    def patch_files(
+        self,
+        index: dict,
+        changed_paths: list[str],
+        repo_path: str,
+        project_settings: dict | None = None,
+    ) -> dict:
+        """Re-index only the given relative paths and refresh RAG + AST for those files."""
+        changed_set = {p.replace("\\", "/") for p in changed_paths}
+        ext_feature = self.profile.get("extensions", {}).get("feature", ".feature")
+        ext_step = self.profile.get("extensions", {}).get("stepDef", ".java")
+        ext_page = self.profile.get("extensions", {}).get("pageObject", ".java")
+
+        for rel_path in changed_set:
+            abs_path = os.path.join(repo_path, rel_path)
+            if not os.path.isfile(abs_path):
+                self._remove_file_from_index(index, rel_path)
+                continue
+
+            entry = self._index_single_file(rel_path, abs_path, repo_path, ext_feature, ext_step, ext_page)
+            if not entry:
+                continue
+
+            category, record = entry
+            index[category] = [
+                item for item in index.get(category, [])
+                if (item.get("file") or "").replace("\\", "/") != rel_path
+            ]
+            index[category].append(record)
+            index.setdefault("fileCatalog", {})[rel_path] = self._catalog_entry_for_file(abs_path, rel_path)
+
+        index["astRegistry"] = self._build_ast_registry(
+            repo_path,
+            index.get("stepDefinitions", []),
+            index.get("pageObjects", []),
+            ext_step,
+        )
+
+        rag = RAGStore(self.index_dir)
+        if rag.load():
+            rag.rebuild_from_framework_index(index, project_settings)
+            rag.save()
+        else:
+            rag.build_from_framework_index(index, project_settings)
+            rag.save()
+
+        index["ragChunkCount"] = rag.chunk_count
+        index["ragSearchMode"] = rag.search_mode
+        index["ragEmbeddingModel"] = rag.embedding_model
+
+        return {
+            "featureCount": len(index.get("features", [])),
+            "stepDefCount": len(index.get("stepDefinitions", [])),
+            "pageObjectCount": len(index.get("pageObjects", [])),
+            "astStepCount": len(index.get("astRegistry", {}).get("steps", [])),
+            "ragChunkCount": index.get("ragChunkCount", 0),
+        }
+
+    def _remove_file_from_index(self, index: dict, rel_path: str) -> None:
+        rel_path = rel_path.replace("\\", "/")
+        for key in ("features", "stepDefinitions", "pageObjects"):
+            index[key] = [
+                item for item in index.get(key, [])
+                if (item.get("file") or "").replace("\\", "/") != rel_path
+            ]
+        if rel_path in index.get("fileCatalog", {}):
+            del index["fileCatalog"][rel_path]
+
+    def _catalog_entry_for_file(self, abs_path: str, rel_path: str) -> dict:
+        import hashlib
+        try:
+            with open(abs_path, "r", encoding="utf-8", errors="ignore") as f:
+                content = f.read()
+        except OSError:
+            content = ""
+        ext = os.path.splitext(rel_path)[1].lower()
+        return {
+            "hash": hashlib.sha256(content.encode("utf-8")).hexdigest()[:16],
+            "size": len(content),
+            "extension": ext,
+            "type": self._infer_file_type(rel_path, ext),
+        }
+
+    def _index_single_file(
+        self,
+        rel_path: str,
+        abs_path: str,
+        repo_path: str,
+        ext_feature: str,
+        ext_step: str,
+        ext_page: str,
+    ) -> tuple[str, dict] | None:
+        """Return (category_key, record) for one file path."""
+        rel_path = rel_path.replace("\\", "/")
+        if rel_path.endswith(ext_feature):
+            records = self._index_features(os.path.dirname(abs_path), repo_path, ext_feature)
+            for rec in records:
+                if (rec.get("file") or "").replace("\\", "/") == rel_path:
+                    return ("features", rec)
+            return None
+        if rel_path.endswith(ext_step):
+            records = self._index_step_defs(os.path.dirname(abs_path), repo_path, ext_step)
+            for rec in records:
+                if (rec.get("file") or "").replace("\\", "/") == rel_path:
+                    return ("stepDefinitions", rec)
+            return None
+        if rel_path.endswith(ext_page):
+            records = self._index_page_objects(os.path.dirname(abs_path), repo_path, ext_page)
+            for rec in records:
+                if (rec.get("file") or "").replace("\\", "/") == rel_path:
+                    return ("pageObjects", rec)
+            return None
+        return None
+
     def get_file_catalog(self) -> dict:
         """Return the file catalog map from the current index."""
         index = self.load_index()
