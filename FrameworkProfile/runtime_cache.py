@@ -4,6 +4,7 @@ import threading
 
 from FrameworkProfile.context_builder import FrameworkContextBuilder
 from FrameworkProfile.indexer import FrameworkIndexer
+from FrameworkProfile.knowledge_graph import KnowledgeGraphStore
 
 
 class FrameworkRuntime:
@@ -17,6 +18,7 @@ class FrameworkRuntime:
         indexer = FrameworkIndexer(project_name, profile)
         self.index = indexer.load_index()
         self.rag = indexer.get_rag_store(self.project_settings)
+        self.knowledge_graph = indexer.get_knowledge_graph()
 
     def build_context(self, user_story_text: str, story_key: str = "") -> str:
         """Build LLM context using cached index/RAG (story-specific retrieval only)."""
@@ -26,7 +28,12 @@ class FrameworkRuntime:
         except Exception:
             pass
         return self.builder.build_context_with_assets(
-            user_story_text, self.index, self.rag, catalog=catalog, story_key=story_key
+            user_story_text,
+            self.index,
+            self.rag,
+            catalog=catalog,
+            story_key=story_key,
+            knowledge_graph=self.knowledge_graph,
         )
 
 

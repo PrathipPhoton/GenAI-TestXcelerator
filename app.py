@@ -198,10 +198,10 @@ def _build_human_instructions(scenario: bool, code: bool, saved_instructions: st
             parts.append(f"""
 Generate test automation for the user story using {stack}.
 
-READ framework_context FIRST. It contains a MANDATORY REUSE CHECK with:
-- Target file paths (feature, step defs, page object) you must update
+READ framework_context FIRST. It contains:
+- FRAMEWORK KNOWLEDGE GRAPH (Graphify): feature → scenario → step → page object relationships
+- MANDATORY REUSE CHECK with target file paths and snippets to extend
 - Existing @Given/@When/@Then steps you must reference in Gherkin WITHOUT re-implementing in Java
-- Snippets of current file content to extend
 
 You MUST output these three sections with EXACT headers:
 
@@ -1239,6 +1239,14 @@ def framework_retrieval_summary():
             summary["targetFiles"] = [
                 t.get("path") for t in plan.get("targets", {}).values() if t.get("path")
             ]
+            kg = indexer.get_knowledge_graph()
+            if kg and kg.graph:
+                from FrameworkProfile.knowledge_graph import format_knowledge_graph_for_llm
+                summary["knowledgeGraphNodes"] = kg.node_count
+                summary["knowledgeGraphEdges"] = kg.edge_count
+                summary["knowledgeGraphPreview"] = format_knowledge_graph_for_llm(
+                    kg.graph, story_text, max_paths=5
+                )[:2000]
         return jsonify(summary)
     except Exception as e:
         return jsonify({"error": str(e)}), 500
@@ -1405,7 +1413,14 @@ def framework_apply_changes():
             return jsonify({"error": "Framework folder path is not configured."}), 400
 
         applier = ChangeApplier(project_name, repo_path, profile)
-        result = applier.apply(changes, story_key, action_label="apply_local")
+        result = applier.apply(
+            changes,
+            story_key,
+            action_label="apply_local",
+            project_settings=settings,
+        )
+        if result.get("success") and result.get("applied"):
+            clear_framework_runtime(project_name)
         return jsonify(result)
     except ValueError as e:
         return jsonify({"error": str(e)}), 400

@@ -1735,6 +1735,20 @@ function closeChangesReviewModal() {
     document.getElementById("changesReviewModal").style.display = "none";
 }
 
+/** Clears pending framework change preview state and UI after apply or dismiss. */
+function clearFrameworkChangesPreview() {
+    pendingFrameworkChanges = null;
+    const summaryEl = document.getElementById("changesSummary");
+    const listEl = document.getElementById("changesFileList");
+    const selectionEl = document.getElementById("changesSelectionSummary");
+    if (summaryEl) {
+        summaryEl.textContent = "Changes applied. Generate again to preview new updates.";
+    }
+    if (listEl) listEl.innerHTML = "";
+    if (selectionEl) selectionEl.textContent = "";
+    updateChangesSelectionUI();
+}
+
 /** Writes accepted framework file changes to the local framework folder. */
 async function applyFrameworkChanges() {
     const accepted = getAcceptedChanges();
@@ -1748,7 +1762,7 @@ async function applyFrameworkChanges() {
         return;
     }
 
-    startSpinner();
+    startSpinner("Applying changes to framework…");
     try {
         const resp = await fetch("/framework/apply-changes", {
             method: "POST",
@@ -1769,9 +1783,11 @@ async function applyFrameworkChanges() {
             showAlert(data.error || data.message || "Apply failed.");
             return;
         }
+        clearFrameworkChangesPreview();
+        closeChangesReviewModal();
         showAlert(data.message || "Changes applied to framework.");
-        await loadFrameworkStatus();
-        await loadFrameworkHistory();
+        loadFrameworkStatus();
+        loadFrameworkHistory();
     } catch (err) {
         showAlert("Failed to apply changes.");
     } finally {
@@ -1808,11 +1824,13 @@ async function raiseFrameworkPR() {
             showAlert(data.error || "Failed to create PR.");
             return;
         }
+        clearFrameworkChangesPreview();
+        closeChangesReviewModal();
         showAlert(data.message || "Pull request created.");
         if (data.prUrl) {
             window.open(data.prUrl, "_blank");
         }
-        await loadFrameworkHistory();
+        loadFrameworkHistory();
     } catch (err) {
         showAlert("Failed to create pull request.");
     } finally {

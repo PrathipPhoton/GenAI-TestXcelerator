@@ -15,6 +15,7 @@ from FrameworkProfile.ast_parser import (
     build_page_object_registry,
 )
 from FrameworkProfile.rag_store import RAGStore
+from FrameworkProfile.knowledge_graph import build_and_save_knowledge_graph, KnowledgeGraphStore
 
 
 STEP_PATTERN = re.compile(
@@ -117,6 +118,10 @@ class FrameworkIndexer:
         index["ragSearchMode"] = rag.search_mode
         index["ragEmbeddingModel"] = rag.embedding_model
 
+        kg_store = build_and_save_knowledge_graph(self.index_dir, index, repo_path)
+        index["knowledgeGraphNodes"] = kg_store.node_count
+        index["knowledgeGraphEdges"] = kg_store.edge_count
+
         self.index_dir.mkdir(parents=True, exist_ok=True)
         with open(self.index_file, "w", encoding="utf-8") as f:
             json.dump(index, f, indent=2, ensure_ascii=False)
@@ -133,6 +138,8 @@ class FrameworkIndexer:
             "ragChunkCount": index.get("ragChunkCount", 0),
             "ragSearchMode": index.get("ragSearchMode", "tfidf"),
             "ragEmbeddingModel": index.get("ragEmbeddingModel", ""),
+            "knowledgeGraphNodes": index.get("knowledgeGraphNodes", 0),
+            "knowledgeGraphEdges": index.get("knowledgeGraphEdges", 0),
             "syncedAt": index["syncedAt"],
             "quickSync": quick,
         }
@@ -192,7 +199,20 @@ class FrameworkIndexer:
             "ragChunkCount": index.get("ragChunkCount", 0),
             "ragSearchMode": index.get("ragSearchMode", "tfidf"),
             "ragEmbeddingModel": index.get("ragEmbeddingModel", ""),
+            "knowledgeGraphNodes": index.get("knowledgeGraphNodes", 0),
+            "knowledgeGraphEdges": index.get("knowledgeGraphEdges", 0),
         }
+
+    def get_knowledge_graph(self) -> KnowledgeGraphStore:
+        """Load persisted Graphify knowledge graph for this project."""
+        store = KnowledgeGraphStore(self.index_dir)
+        if not store.load():
+            index = self.load_index()
+            if index:
+                return build_and_save_knowledge_graph(
+                    self.index_dir, index, self.profile.get("repoPath", "")
+                )
+        return store
 
     def get_rag_store(self, project_settings: dict | None = None) -> RAGStore:
         """Load the persisted RAG vector store for this project."""

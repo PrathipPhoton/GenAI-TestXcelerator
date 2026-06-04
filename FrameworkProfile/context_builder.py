@@ -7,6 +7,10 @@ from FrameworkProfile.templates import get_template
 from FrameworkProfile.ast_parser import match_steps_to_story
 from FrameworkProfile.rag_store import RAGStore
 from FrameworkProfile.reuse_analyzer import build_reuse_plan, format_reuse_plan_for_llm
+from FrameworkProfile.knowledge_graph import (
+    KnowledgeGraphStore,
+    format_knowledge_graph_for_llm,
+)
 
 
 class FrameworkContextBuilder:
@@ -42,6 +46,7 @@ class FrameworkContextBuilder:
     def build_context_with_assets(
         self, user_story_text: str, index: dict | None, rag: RAGStore | None,
         catalog: dict | None = None, story_key: str = "",
+        knowledge_graph: KnowledgeGraphStore | None = None,
     ) -> str:
         """Build context using pre-loaded index/RAG (safe for parallel story generation)."""
         if not self.profile.get("enabled"):
@@ -65,6 +70,12 @@ class FrameworkContextBuilder:
             reuse_section = format_reuse_plan_for_llm(reuse_plan)
             if reuse_section:
                 sections.append(reuse_section)
+
+            graph_section = self._build_knowledge_graph_section(
+                user_story_text, index, knowledge_graph
+            )
+            if graph_section:
+                sections.append(graph_section)
 
             rag_section = self._build_rag_section_cached(user_story_text, rag)
             if rag_section:
@@ -134,12 +145,16 @@ class FrameworkContextBuilder:
         step_registry = index.get("astRegistry", {}).get("steps", [])
         ast_matches = match_steps_to_story(user_story_text, step_registry, self.MAX_AST_STEPS)
 
+        kg = self.indexer.get_knowledge_graph()
+        graph = kg.graph if kg else {}
         return {
             "ragHits": len(rag_hits),
             "astMatches": len(ast_matches),
             "totalStepsInRegistry": len(step_registry),
             "ragTopFiles": [h.get("file") for h in rag_hits[:5]],
             "astTopSteps": [s.get("signature") for s in ast_matches[:5]],
+            "knowledgeGraphNodes": graph.get("nodeCount", 0),
+            "knowledgeGraphEdges": graph.get("edgeCount", 0),
         }
 
     def _build_profile_section(self) -> str:
@@ -153,8 +168,27 @@ class FrameworkContextBuilder:
             f"steps={self.profile.get('stepDefPath')}, "
             f"pages={self.profile.get('pageObjectPath')}\n"
             f"Reuse Existing Steps: {self.profile.get('reuseExistingSteps', True)}\n"
-            f"Intelligence: RAG semantic search + Java AST step registry"
+            f"Intelligence: Graphify knowledge graph + RAG semantic search + Java AST step registry"
         )
+
+    def _build_knowledge_graph_section(
+        self,
+        user_story_text: str,
+        index: dict | None,
+        knowledge_graph: KnowledgeGraphStore | None,
+    ) -> str:
+        """Inject Graphify relationship chains into the LLM prompt."""
+        if not index:
+            return ""
+        graph = {}
+        if knowledge_graph and knowledge_graph.graph:
+            graph = knowledge_graph.graph
+        else:
+            try:
+                graph = self.indexer.get_knowledge_graph().graph
+            except Exception:
+                return ""
+        return format_knowledge_graph_for_llm(graph, user_story_text)
 
     def _build_ast_section(self, user_story_text: str, index: dict) -> str:
         """Match user story text against AST-parsed Cucumber step definitions."""
@@ -215,19 +249,20 @@ class FrameworkContextBuilder:
         ]
         if reuse:
             rules.extend([
-                "3. The MANDATORY REUSE CHECK section is authoritative — follow target file paths exactly.",
-                "4. REUSE steps in AST/registry in Gherkin; do NOT generate duplicate Java step methods.",
-                "5. Only CREATE new step definitions for Gherkin steps with no registry match.",
-                "6. EXTEND existing page object classes — add methods only; never create {storyKey}_page_objects classes.",
+                "3. The FRAMEWORK KNOWLEDGE GRAPH (Graphify) shows how features, steps, and page objects connect — follow it.",
+                "4. The MANDATORY REUSE CHECK section is authoritative — follow target file paths exactly.",
+                "5. REUSE steps in AST/registry in Gherkin; do NOT generate duplicate Java step methods.",
+                "6. Only CREATE new step definitions for Gherkin steps with no registry match.",
+                "7. EXTEND existing page object classes — add methods only; never create {storyKey}_page_objects classes.",
                 "   Page Object section = new methods for the TARGET class from REUSE CHECK (no new public class wrapper).",
-                "7. APPEND new scenarios to the target feature file — no duplicate scenario titles.",
+                "8. APPEND new scenarios to the target feature file — no duplicate scenario titles.",
             ])
         else:
             rules.append("3. Generate self-contained new test artifacts for this user story.")
 
         rules.extend([
-            "8. Separate output sections with ************Section Break*****************",
-            "9. Label sections as **Feature File**:, **Step Definition Code**:, **Page Object Code**: when generating code.",
+            "9. Separate output sections with ************Section Break*****************",
+            "10. Label sections as **Feature File**:, **Step Definition Code**:, **Page Object Code**: when generating code.",
         ])
         return "\n".join(rules)
 

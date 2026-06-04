@@ -7,6 +7,7 @@ from FrameworkProfile.change_planner import ChangePlanner
 from FrameworkProfile.change_applier import ChangeApplier
 from FrameworkProfile.history_store import HistoryStore
 from FrameworkProfile.ast_parser import match_steps_to_story
+from FrameworkProfile.knowledge_graph import graphify_index, format_knowledge_graph_for_llm
 
 __all__ = [
     "load_framework_profile",
@@ -17,4 +18,6 @@ __all__ = [
     "ChangeApplier",
     "HistoryStore",
     "match_steps_to_story",
+    "graphify_index",
+    "format_knowledge_graph_for_llm",
 ]

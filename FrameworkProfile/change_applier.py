@@ -1,6 +1,7 @@
 """Apply accepted framework file changes to the local repository."""
 
 import os
+import threading
 from datetime import datetime, timezone
 
 from FrameworkProfile.history_store import HistoryStore
@@ -16,8 +17,14 @@ class ChangeApplier:
         self.profile = profile
         self.history = HistoryStore(project_name)
 
-    def apply(self, changes: list, story_key: str, action_label: str = "apply_local") -> dict:
-        """Write accepted changes to disk, record history, and re-sync the index."""
+    def apply(
+        self,
+        changes: list,
+        story_key: str,
+        action_label: str = "apply_local",
+        project_settings: dict | None = None,
+    ) -> dict:
+        """Write accepted changes to disk, record history, and quick re-sync the index."""
         applied = []
         errors = []
 
@@ -60,15 +67,21 @@ class ChangeApplier:
             }
             change_id = self.history.record_change(record)
 
-            indexer = FrameworkIndexer(self.project_name, self.profile)
-            indexer.sync()
+            def _reindex_background():
+                try:
+                    indexer = FrameworkIndexer(self.project_name, self.profile)
+                    indexer.sync(quick=True, project_settings=project_settings or {})
+                except Exception:
+                    pass
+
+            threading.Thread(target=_reindex_background, daemon=True).start()
 
             return {
                 "success": len(errors) == 0,
                 "applied": applied,
                 "errors": errors,
                 "changeId": change_id,
-                "message": f"Applied {len(applied)} file(s) to framework.",
+                "message": f"Applied {len(applied)} file(s) to framework. Index refresh runs in background.",
             }
 
         return {
