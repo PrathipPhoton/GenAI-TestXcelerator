@@ -4,11 +4,6 @@
  */
 
 var pendingFrameworkChanges = null;
-var generationTargetOverrides = { feature: "", stepDef: "", pageObject: "" };
-var reviewTargetOverrides = { feature: "", stepDef: "", pageObject: "" };
-var targetCandidatesCache = {};
-var reusePreviewDebounce = null;
-var reviewPreviewDebounce = null;
 var generationInProgress = false;
 /** Max concurrent /generate_one_story requests during multi-story generation. */
 var GENERATION_CONCURRENCY = 3;
@@ -173,7 +168,6 @@ function loadMultUserStory() {
             checkbox.type = "checkbox";
             checkbox.addEventListener("change", () => {
                 updateCheckAllState();
-                loadReusePreview(false);
             });
 
             const label = document.createElement("span");
@@ -186,7 +180,6 @@ function loadMultUserStory() {
         });
 
         showStoryCheckAll(true);
-        loadReusePreview(false);
         endSpinner();
     })
     .catch(error => {
@@ -514,8 +507,8 @@ function hideGenerationProgress() {
     if (overlayText) overlayText.textContent = "";
 }
 
-/** Story text from a single selected checkbox (for reuse preview). */
-function getSelectedStoryTextForReuse() {
+/** Story hint for framework review (single selected story or search box). */
+function getStoryHintForFramework() {
     const checkboxes = document.querySelectorAll("#editableDiv .story-list-item input[type='checkbox']");
     const labels = document.querySelectorAll("#editableDiv .story-label");
     const selected = [];
@@ -532,172 +525,6 @@ function getSelectedStoryTextForReuse() {
         return storyId;
     }
     return "";
-}
-
-/** Load pre-generation reuse summary from framework index. */
-async function loadReusePreview(force) {
-    const panel = document.getElementById("reusePreviewPanel");
-    const projectName = document.getElementById("projectSelect")?.value;
-    const codeOn = document.getElementById("codebox")?.checked;
-    const storyText = getSelectedStoryTextForReuse();
-
-    if (!panel || !projectName || !codeOn) {
-        if (panel) panel.hidden = true;
-        return;
-    }
-
-    if (!storyText) {
-        panel.hidden = false;
-        document.getElementById("reusePreviewHint").textContent =
-            "Select exactly one story (checkbox) to preview framework reuse targets.";
-        document.getElementById("reusePreviewStats").innerHTML = "";
-        document.getElementById("reusePreviewTargets").innerHTML = "";
-        document.getElementById("reusePreviewSteps").innerHTML = "";
-        return;
-    }
-
-    panel.hidden = false;
-    if (force) {
-        startSpinner("Loading reuse preview…");
-    }
-
-    try {
-        const resp = await fetch("/framework/retrieval-summary", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-                project_name: projectName,
-                story_text: storyText,
-                target_overrides: generationTargetOverrides,
-            }),
-        });
-        const data = await resp.json();
-        if (!resp.ok || data.error) {
-            document.getElementById("reusePreviewHint").textContent =
-                data.error || "Could not load reuse preview. Sync framework first.";
-            return;
-        }
-        renderReusePreview(data);
-    } catch (err) {
-        console.error(err);
-        document.getElementById("reusePreviewHint").textContent = "Failed to load reuse preview.";
-    } finally {
-        if (force) endSpinner();
-    }
-}
-
-/** Render reuse preview panel from API response. */
-function renderReusePreview(data) {
-    const hintEl = document.getElementById("reusePreviewHint");
-    const statsEl = document.getElementById("reusePreviewStats");
-    const targetsEl = document.getElementById("reusePreviewTargets");
-    const stepsEl = document.getElementById("reusePreviewSteps");
-
-    if (!data.reuseEnabled) {
-        hintEl.textContent = "Framework integration is off. Enable it in Settings to use reuse preview.";
-        statsEl.innerHTML = "";
-        targetsEl.innerHTML = "";
-        stepsEl.innerHTML = "";
-        return;
-    }
-
-    hintEl.textContent = "Target files and steps the generator will reuse (override paths before Generate if needed).";
-
-    statsEl.innerHTML = [
-        `<span class="reuse-stat-chip">RAG hits: ${data.ragHits ?? 0}</span>`,
-        `<span class="reuse-stat-chip">AST step matches: ${data.astMatches ?? 0}</span>`,
-        `<span class="reuse-stat-chip">Registry: ${data.totalStepsInRegistry ?? 0} steps</span>`,
-        data.knowledgeGraphNodes
-            ? `<span class="reuse-stat-chip">Graph: ${data.knowledgeGraphNodes} nodes</span>`
-            : "",
-    ].join("");
-
-    const targets = data.reuseTargets || {};
-    const artifactOrder = [
-        ["feature", "Feature file"],
-        ["stepDef", "Step definitions"],
-        ["pageObject", "Page object"],
-    ];
-
-    targetsEl.innerHTML = "";
-    artifactOrder.forEach(([key, label]) => {
-        const t = targets[key] || {};
-        const row = document.createElement("div");
-        row.className = "reuse-target-row";
-        const exists = t.exists
-            ? '<span class="reuse-target-exists">UPDATE</span>'
-            : '<span class="reuse-target-new">CREATE</span>';
-        row.innerHTML = `
-            <label>${label}</label>
-            <select id="reuseTarget_${key}" data-artifact="${key}"></select>
-            ${exists}
-        `;
-        targetsEl.appendChild(row);
-        populateTargetSelect(
-            row.querySelector("select"),
-            key,
-            generationTargetOverrides[key] || t.path || ""
-        );
-        row.querySelector("select").addEventListener("change", (e) => {
-            generationTargetOverrides[key] = e.target.value;
-            loadReusePreview(false);
-        });
-    });
-
-    const steps = data.existingSteps || [];
-    if (steps.length) {
-        stepsEl.innerHTML = `<strong>Steps to reuse in Gherkin (${steps.length}):</strong><ul class="reuse-steps-list">${
-            steps.slice(0, 12).map((s) =>
-                `<li>@${escapeHtml(s.annotation || "Step")}("${escapeHtml(s.pattern || "")}")</li>`
-            ).join("")
-        }</ul>`;
-    } else {
-        stepsEl.innerHTML = "<em>No matching registry steps — new step definitions may be generated.</em>";
-    }
-}
-
-/** Fetch and fill target file dropdown. */
-async function populateTargetSelect(selectEl, artifactType, currentPath) {
-    if (!selectEl) return;
-    const projectName = document.getElementById("projectSelect")?.value;
-    if (!projectName) return;
-
-    if (!targetCandidatesCache[artifactType]) {
-        try {
-            const resp = await fetch(
-                `/framework/target-candidates?project_name=${encodeURIComponent(projectName)}&artifact_type=${encodeURIComponent(artifactType)}`
-            );
-            const data = await resp.json();
-            targetCandidatesCache[artifactType] = data.candidates || [];
-        } catch (err) {
-            targetCandidatesCache[artifactType] = [];
-        }
-    }
-
-    const candidates = targetCandidatesCache[artifactType];
-    selectEl.innerHTML = "";
-    const autoOpt = document.createElement("option");
-    autoOpt.value = "";
-    autoOpt.textContent = "(Auto — smart match)";
-    selectEl.appendChild(autoOpt);
-
-    const seen = new Set();
-    candidates.forEach((c) => {
-        if (!c.path || seen.has(c.path)) return;
-        seen.add(c.path);
-        const opt = document.createElement("option");
-        opt.value = c.path;
-        opt.textContent = c.label || c.path;
-        selectEl.appendChild(opt);
-    });
-
-    if (currentPath && !seen.has(currentPath)) {
-        const opt = document.createElement("option");
-        opt.value = currentPath;
-        opt.textContent = currentPath + " (suggested)";
-        selectEl.appendChild(opt);
-    }
-    selectEl.value = currentPath || "";
 }
 
 /** Returns common generation request fields from the UI. */
@@ -736,7 +563,6 @@ async function fetchOneStoryGeneration(storyLabel, opts, reset, skipGlobalUpdate
             prompt: opts.prompt,
             reset: !!reset,
             skip_global_update: !!skipGlobalUpdate,
-            target_overrides: generationTargetOverrides,
         }),
     });
     const data = await response.json().catch(() => ({}));
@@ -893,7 +719,6 @@ async function runParallelGeneration(storyLabels, outputBox) {
     generationInProgress = true;
     switchAppTab("generation");
     outputBox.value = "";
-    await loadReusePreview(true);
     showGenerationProgress(0, total, storyLabels[0], { parallel: true, inFlight: 0 });
     startSpinner();
 
@@ -941,7 +766,6 @@ async function fetchSingleStoryGeneration(content, opts) {
             code: opts.code,
             context: opts.context,
             prompt: opts.prompt,
-            target_overrides: generationTargetOverrides,
         }),
     });
     const data = await response.json().catch(() => ({}));
@@ -995,7 +819,6 @@ async function generateScenarios() {
         generationInProgress = true;
         switchAppTab("generation");
         outputBox.value = "";
-        await loadReusePreview(true);
         showGenerationProgress(0, 1, "Single story");
         startSpinner();
 
@@ -1245,11 +1068,7 @@ function refreshContent() {
     hide_displayExportButton("hide");
     hideGenerationProgress();
     pendingFrameworkChanges = null;
-    generationTargetOverrides = { feature: "", stepDef: "", pageObject: "" };
-    reviewTargetOverrides = { feature: "", stepDef: "", pageObject: "" };
     enableReviewChangesButton(false);
-    const reusePanel = document.getElementById("reusePreviewPanel");
-    if (reusePanel) reusePanel.hidden = true;
 }
 
 /** Clears generation panel fields via refreshContent. */
@@ -1681,7 +1500,7 @@ function toggleLLMFields() {
 async function previewFrameworkChanges() {
     const projectName = document.getElementById("projectSelect")?.value;
     const content = document.getElementById("rightTextBox")?.value?.trim();
-    const storyHint = getSelectedStoryTextForReuse()
+    const storyHint = getStoryHintForFramework()
         || document.getElementById("editableDiv")?.innerText?.trim()
         || document.getElementById("txtStoryID")?.value?.trim() || "";
 
@@ -1689,12 +1508,6 @@ async function previewFrameworkChanges() {
         showAlert("Generate test content first before reviewing changes.");
         return;
     }
-
-    reviewTargetOverrides = {
-        feature: generationTargetOverrides.feature || "",
-        stepDef: generationTargetOverrides.stepDef || "",
-        pageObject: generationTargetOverrides.pageObject || "",
-    };
 
     startSpinner("Analyzing framework changes…");
     try {
@@ -1705,7 +1518,6 @@ async function previewFrameworkChanges() {
                 project_name: projectName,
                 content,
                 story_hint: storyHint,
-                target_overrides: reviewTargetOverrides,
             }),
         });
         const data = await resp.json();
@@ -1882,11 +1694,10 @@ function renderChangesPreview(plan) {
         const artifactLabel = (change.artifactType || "")
             .replace("stepDef", "step def")
             .replace("pageObject", "page object");
-        const pathSelectId = `reviewTarget_${idx}`;
         headerMain.innerHTML = `
             <span class="change-action-badge ${change.action}">${change.action}</span>
             ${artifactLabel ? `<span class="change-artifact-type">${escapeHtml(artifactLabel)}</span>` : ""}
-            <select id="${pathSelectId}" class="change-target-override" data-artifact="${escapeHtml(change.artifactType || "")}" title="Override target file"></select>
+            ${change.path ? `<span class="change-file-path" title="${escapeHtml(change.path)}">${escapeHtml(change.path)}</span>` : ""}
             ${change.mergeReason ? `<span class="change-merge-reason" title="${escapeHtml(change.mergeReason)}">↳ ${escapeHtml(change.mergeReason)}</span>` : ""}
             <span class="change-file-stats">
                 <span class="stat-add">+${change.linesAdded || 0}</span>
@@ -1934,19 +1745,6 @@ function renderChangesPreview(plan) {
         header.appendChild(headerMain);
         header.appendChild(actions);
 
-        const pathSelect = item.querySelector(`#${pathSelectId}`);
-        if (pathSelect && change.artifactType) {
-            populateTargetSelect(
-                pathSelect,
-                change.artifactType,
-                reviewTargetOverrides[change.artifactType] || change.path || ""
-            );
-            pathSelect.addEventListener("change", (e) => {
-                reviewTargetOverrides[change.artifactType] = e.target.value;
-                scheduleReviewPreviewRefresh();
-            });
-        }
-
         const diffWrap = document.createElement("div");
         diffWrap.className = "change-file-diff" + (idx === 0 && status !== "rejected" ? " open" : "");
         diffWrap.innerHTML = renderDiffHtml(change.diff);
@@ -1957,48 +1755,6 @@ function renderChangesPreview(plan) {
     });
 
     updateChangesSelectionUI();
-}
-
-/** Debounced re-preview after target path override. */
-function scheduleReviewPreviewRefresh() {
-    if (reviewPreviewDebounce) clearTimeout(reviewPreviewDebounce);
-    reviewPreviewDebounce = setTimeout(() => {
-        refreshFrameworkPreviewInModal();
-    }, 600);
-}
-
-/** Re-run preview without closing the review modal. */
-async function refreshFrameworkPreviewInModal() {
-    const projectName = document.getElementById("projectSelect")?.value;
-    const content = document.getElementById("rightTextBox")?.value?.trim();
-    const storyHint = getSelectedStoryTextForReuse()
-        || document.getElementById("txtStoryID")?.value?.trim() || "";
-    if (!content || !projectName) return;
-
-    const summaryEl = document.getElementById("changesSummary");
-    if (summaryEl) summaryEl.textContent = "Recalculating changes with new target paths…";
-
-    try {
-        const resp = await fetch("/framework/preview-changes", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-                project_name: projectName,
-                content,
-                story_hint: storyHint,
-                target_overrides: reviewTargetOverrides,
-            }),
-        });
-        const data = await resp.json();
-        if (!resp.ok || data.error) {
-            showAlert(data.error || "Failed to refresh preview.");
-            return;
-        }
-        pendingFrameworkChanges = data;
-        renderChangesPreview(data);
-    } catch (err) {
-        console.error(err);
-    }
 }
 
 /** Closes the framework changes review modal. */
@@ -2146,7 +1902,6 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById("llmSelect")?.addEventListener("change", toggleLLMFields);
   document.getElementById("txtStoryID")?.addEventListener("input", searchStory);
   loadFrameworkStatus();
-  document.getElementById("codebox")?.addEventListener("change", () => loadReusePreview(false));
   previewDiscoveredPaths();
   loadContextPromptFromStorage();
   document.getElementById("txtcontext")?.addEventListener("input", updateContextCharCounts);

@@ -1217,59 +1217,6 @@ def framework_rag_search():
         return jsonify({"error": str(e)}), 500
 
 
-@app.route('/framework/retrieval-summary', methods=['POST'])
-def framework_retrieval_summary():
-    """Preview RAG + AST matches for a user story (reuse report)."""
-    data = request.json or {}
-    project_name = data.get("project_name")
-    story_text = (data.get("story_text") or "").strip()
-
-    if not project_name:
-        return jsonify({"error": "Project name is required"}), 400
-    if not story_text:
-        return jsonify({"error": "Story text is required"}), 400
-
-    try:
-        settings = load_project_settings(project_name)
-        profile = load_framework_profile(settings)
-        builder = FrameworkContextBuilder(project_name, profile, settings)
-        summary = builder.get_retrieval_summary(story_text)
-        if profile.get("enabled"):
-            indexer = FrameworkIndexer(project_name, profile)
-            index = indexer.load_index()
-            rag = indexer.get_rag_store(settings)
-            catalog = indexer.get_file_catalog()
-            story_key = ""
-            match = re.search(r"([A-Z][A-Z0-9]+-\d+)", story_text)
-            if match:
-                story_key = match.group(1).upper()
-            from FrameworkProfile.reuse_analyzer import build_reuse_plan
-            overrides = data.get("target_overrides") or {}
-            plan = build_reuse_plan(
-                story_text, story_key, profile, index, rag, catalog,
-                target_overrides=overrides,
-            )
-            summary["reuseTargets"] = plan.get("targets", {})
-            summary["existingStepsToReuse"] = len(plan.get("existingSteps", []))
-            summary["existingSteps"] = plan.get("existingSteps", [])[:15]
-            summary["existingPageObjects"] = plan.get("existingPageObjects", [])[:5]
-            summary["targetFiles"] = [
-                t.get("path") for t in plan.get("targets", {}).values() if t.get("path")
-            ]
-            summary["reuseEnabled"] = plan.get("reuseEnabled", False)
-            kg = indexer.get_knowledge_graph()
-            if kg and kg.graph:
-                from FrameworkProfile.knowledge_graph import format_knowledge_graph_for_llm
-                summary["knowledgeGraphNodes"] = kg.node_count
-                summary["knowledgeGraphEdges"] = kg.edge_count
-                summary["knowledgeGraphPreview"] = format_knowledge_graph_for_llm(
-                    kg.graph, story_text, max_paths=5
-                )[:2000]
-        return jsonify(summary)
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-
 @app.route('/framework/target-candidates', methods=['GET'])
 def framework_target_candidates():
     """List indexed framework files for target path override dropdowns."""
