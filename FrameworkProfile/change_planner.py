@@ -6,6 +6,7 @@ import re
 from FrameworkProfile.change_parser import (
     parse_generated_content,
     extract_story_key,
+    split_multi_story_generated_content,
     make_diff,
     content_hash,
     read_framework_file_content,
@@ -48,12 +49,54 @@ class ChangePlanner:
         target_overrides: dict | None = None,
     ) -> dict:
         """Parse generated content and return a list of planned file changes."""
-        parsed = parse_generated_content(generated_content)
-        story_key = extract_story_key(story_hint or generated_content)
+        segments = split_multi_story_generated_content(generated_content)
+        multi_story = len(segments) > 1
 
+        all_changes = []
+        summary = {"create": 0, "update": 0, "unchanged": 0}
+        parsed_summary = {"feature": False, "stepDef": False, "pageObject": False}
+        story_keys = []
+
+        for story_key, segment in segments:
+            story_keys.append(story_key)
+            segment_hint = story_key if multi_story else (story_hint or story_key)
+            changes, seg_summary, seg_parsed = self._plan_story_segment(
+                segment,
+                story_key,
+                segment_hint,
+                target_overrides,
+                separate_page_object_per_story=multi_story,
+            )
+            all_changes.extend(changes)
+            for key in summary:
+                summary[key] += seg_summary.get(key, 0)
+            for key in parsed_summary:
+                parsed_summary[key] = parsed_summary[key] or seg_parsed.get(key, False)
+
+        primary_key = story_keys[0] if len(story_keys) == 1 else "MULTI"
+
+        return {
+            "storyKey": primary_key,
+            "storyKeys": story_keys,
+            "multiStory": multi_story,
+            "changes": all_changes,
+            "summary": summary,
+            "totalFiles": len(all_changes),
+            "parsedArtifacts": parsed_summary,
+        }
+
+    def _plan_story_segment(
+        self,
+        generated_content: str,
+        story_key: str,
+        story_hint: str,
+        target_overrides: dict | None,
+        separate_page_object_per_story: bool,
+    ) -> tuple[list, dict, dict]:
+        """Plan file changes for one story's generated segment."""
+        parsed = parse_generated_content(generated_content)
         changes = []
         summary = {"create": 0, "update": 0, "unchanged": 0}
-
         parsed_summary = {
             k: bool((parsed.get(k) or "").strip())
             for k in ("feature", "stepDef", "pageObject")
@@ -65,6 +108,7 @@ class ChangePlanner:
                 continue
 
             generated_raw = new_content
+            use_domain_java = artifact_type in ("stepDef", "pageObject")
             rel_path, merge_reason = resolve_smart_target(
                 artifact_type,
                 new_content,
@@ -74,11 +118,16 @@ class ChangePlanner:
                 self.framework_index,
                 self.rag_store,
                 story_text=story_hint or generated_content,
+                separate_page_object_per_story=separate_page_object_per_story,
+                use_domain_java_targets=use_domain_java,
             )
             override_path = (target_overrides or {}).get(artifact_type, "").strip()
-            if override_path:
+            if override_path and not multi_story_override_conflict(
+                use_domain_java, artifact_type
+            ):
                 rel_path = override_path.replace("\\", "/")
                 merge_reason = "user_override"
+
             abs_path = os.path.join(self.repo_path, rel_path)
             existing = self._read_existing(rel_path)
             file_exists = framework_file_exists(
@@ -97,6 +146,7 @@ class ChangePlanner:
                     rel_path,
                     existing,
                     target_class_name=target_class,
+                    unique_page_class_per_story=use_domain_java and not existing,
                 )
 
             if file_exists or existing:
@@ -117,7 +167,8 @@ class ChangePlanner:
                 merged = new_content
                 action = "create"
                 if merge_reason.startswith("rag:") or merge_reason.startswith("matched_class:"):
-                    merge_reason = "new_file"
+                    if not separate_po:
+                        merge_reason = "new_file"
 
             if action == "unchanged":
                 summary["unchanged"] += 1
@@ -156,13 +207,7 @@ class ChangePlanner:
                 "contentHash": content_hash(merged),
             })
 
-        return {
-            "storyKey": story_key,
-            "changes": changes,
-            "summary": summary,
-            "totalFiles": len(changes),
-            "parsedArtifacts": parsed_summary,
-        }
+        return changes, summary, parsed_summary
 
     def _read_existing(self, rel_path: str) -> str:
         """Read existing file content from catalog (if stored) or framework repo on disk."""
@@ -181,3 +226,8 @@ class ChangePlanner:
         """Count lines present in old content but not in new."""
         new_set = set(new.splitlines())
         return sum(1 for line in old.splitlines() if line not in new_set)
+
+
+def multi_story_override_conflict(use_domain_java: bool, artifact_type: str) -> bool:
+    """Ignore overrides that force story-key paths for domain-based Java artifacts."""
+    return use_domain_java and artifact_type in ("pageObject", "stepDef")

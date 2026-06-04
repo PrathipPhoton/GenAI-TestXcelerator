@@ -28,10 +28,15 @@ def is_story_key_artifact_class(class_name: str, story_key: str = "") -> bool:
     if STORY_KEY_CLASS_ALT.match(name):
         return True
     if story_key:
-        sk = story_key.replace("-", "_").upper()
-        normalized = name.upper().replace("-", "_")
-        if sk in normalized and ("PAGE" in normalized or "STEP" in normalized):
-            return True
+        normalized = name.upper().replace("-", "")
+        sk_compact = story_key.replace("-", "").upper()
+        sk_num = story_key.split("-")[-1] if "-" in story_key else ""
+        if sk_compact and sk_compact in normalized:
+            if any(tok in normalized for tok in ("PAGE", "STEP", "DEF", "SCENARIO")):
+                return True
+        if sk_num and sk_num in normalized:
+            if any(tok in normalized for tok in ("PAGE", "STEP", "DEF", "SCENARIO")):
+                return True
     return False
 
 
@@ -130,6 +135,7 @@ def normalize_java_artifact(
     target_path: str,
     existing_content: str,
     target_class_name: str | None = None,
+    unique_page_class_per_story: bool = False,
 ) -> str:
     """
     When updating an existing file, convert story-key wrapper classes to methods-only.
@@ -148,11 +154,42 @@ def normalize_java_artifact(
             return normalized
         return java_content
 
-    if is_story_key_artifact_class(generated_class, story_key) and artifact_type == "pageObject":
-        sensible = _sensible_page_class_name(story_key, java_content)
+    use_domain = unique_page_class_per_story or artifact_type in ("stepDef", "pageObject")
+
+    if artifact_type in ("stepDef", "pageObject") and not existing_content and use_domain:
+        if artifact_type == "pageObject":
+            target_name = derive_page_class_name(story_key, java_content)
+        else:
+            target_name = derive_step_def_class_name(story_key, java_content)
+        if generated_class and generated_class != target_name:
+            return _rename_java_class(java_content, generated_class, target_name)
+        if not generated_class and target_name:
+            return _ensure_java_class_wrapper(java_content, target_name)
+
+    if is_story_key_artifact_class(generated_class, story_key):
+        if artifact_type == "pageObject":
+            sensible = derive_page_class_name(story_key, java_content)
+        elif artifact_type == "stepDef":
+            sensible = derive_step_def_class_name(story_key, java_content)
+        else:
+            return java_content
         return _rename_java_class(java_content, generated_class, sensible)
 
     return java_content
+
+
+def _ensure_java_class_wrapper(java_content: str, class_name: str) -> str:
+    """Wrap methods-only output in a public class when creating a new page object file."""
+    if re.search(r"public\s+class\s+\w+", java_content or ""):
+        return java_content
+    body = (java_content or "").strip()
+    if not body:
+        return java_content
+    return (
+        f"public class {class_name} {{\n\n"
+        f"{body}\n\n"
+        f"}}\n"
+    )
 
 
 def _class_from_java(java_content: str) -> str | None:
@@ -160,28 +197,117 @@ def _class_from_java(java_content: str) -> str | None:
     return match.group(1) if match else None
 
 
-def _sensible_page_class_name(story_key: str, java_content: str) -> str:
-    """Derive a domain Page class name instead of NGDP-XXXX_page_objects."""
+DOMAIN_KEYWORD_HINTS = [
+    ("order history", "OrderHistory"),
+    ("orderhistory", "OrderHistory"),
+    ("cart", "Cart"),
+    ("checkout", "Checkout"),
+    ("menu", "Menu"),
+    ("login", "Login"),
+    ("sign in", "SignIn"),
+    ("signin", "SignIn"),
+    ("home", "Home"),
+    ("brand", "Branding"),
+    ("logo", "Branding"),
+    ("footer", "Footer"),
+    ("header", "Header"),
+    ("reward", "Rewards"),
+    ("splash", "Splash"),
+]
+
+
+def _domain_base_from_content(story_key: str, java_content: str) -> str:
+    """Domain label without Page/Steps suffix (e.g. Branding, Cart)."""
     blob = (java_content or "").lower()
-    hints = [
-        ("cart", "CartPage"),
-        ("checkout", "CheckoutPage"),
-        ("menu", "MenuPage"),
-        ("login", "LoginPage"),
-        ("sign", "SignInPage"),
-        ("home", "HomePage"),
-        ("brand", "BrandingPage"),
-        ("logo", "BrandingPage"),
-        ("footer", "FooterPage"),
-        ("header", "HeaderPage"),
-        ("reward", "RewardsPage"),
-        ("splash", "SplashPage"),
-    ]
-    for keyword, class_name in hints:
+    if story_key:
+        blob = f"{story_key} {blob}".lower()
+    for keyword, base in DOMAIN_KEYWORD_HINTS:
         if keyword in blob:
-            return class_name
-    key_part = story_key.split("-")[-1] if story_key else "Generated"
-    return f"Story{key_part}Page"
+            return base
+    return "Generated"
+
+
+def _derive_domain_class_name(
+    story_key: str,
+    java_content: str,
+    suffix: str,
+) -> str:
+    """Build domain Java class name with suffix Page or Steps."""
+    class_match = re.search(r"public\s+class\s+(\w+)", java_content or "")
+    generated_class = class_match.group(1) if class_match else ""
+
+    if generated_class and not is_story_key_artifact_class(generated_class, story_key):
+        name = generated_class
+    else:
+        name = f"{_domain_base_from_content(story_key, java_content)}{suffix}"
+
+    return normalize_java_class_name(name, story_key, suffix=suffix)
+
+
+def derive_page_class_name(
+    story_key: str,
+    java_content: str,
+    *,
+    unique_per_story: bool = False,
+) -> str:
+    """Domain page class (BrandingPage) — never Jira id in the name."""
+    del unique_per_story
+    return _derive_domain_class_name(story_key, java_content, "Page")
+
+
+def derive_step_def_class_name(story_key: str, java_content: str) -> str:
+    """Domain step def class (BrandingSteps) — never NGDP-XXXX_step_defs."""
+    return _derive_domain_class_name(story_key, java_content, "Steps")
+
+
+def normalize_page_class_name(class_name: str, story_key: str = "") -> str:
+    """Backward-compatible alias for page class normalization."""
+    return normalize_java_class_name(class_name, story_key, suffix="Page")
+
+
+def normalize_java_class_name(
+    class_name: str,
+    story_key: str = "",
+    *,
+    suffix: str = "Page",
+) -> str:
+    """Strip Jira ids from Page/Steps class names (Branding84466Page -> BrandingPage)."""
+    if not class_name:
+        return class_name
+
+    name = class_name.strip()
+    if story_key:
+        sk_num = story_key.split("-")[-1] if "-" in story_key else ""
+        sk_compact = story_key.replace("-", "").upper()
+        if sk_num:
+            name = re.sub(re.escape(sk_num), "", name, flags=re.IGNORECASE)
+        if sk_compact:
+            name = re.sub(re.escape(sk_compact), "", name, flags=re.IGNORECASE)
+
+    name = re.sub(r"[_-]?step[_-]?defs?$", "", name, flags=re.IGNORECASE)
+    name = re.sub(r"[_-]?page[_-]?objects?$", "", name, flags=re.IGNORECASE)
+
+    if name.endswith(suffix) and len(name) > len(suffix):
+        base = re.sub(r"\d+$", "", name[: -len(suffix)])
+        if base:
+            name = f"{base}{suffix}"
+
+    if re.match(rf"^Story\d+{re.escape(suffix)}$", name, re.IGNORECASE):
+        return f"Generated{suffix}"
+
+    proj_only = re.match(r"^([A-Z][A-Z0-9]{1,8})$", name[: -len(suffix)] if name.endswith(suffix) else name)
+    if proj_only and story_key and proj_only.group(1) == story_key.split("-")[0].upper():
+        return f"Generated{suffix}"
+
+    if name and not name.endswith(suffix):
+        if name.endswith("Page") and suffix == "Steps":
+            name = name[:-4] + suffix
+        elif name.endswith("Steps") and suffix == "Page":
+            name = name[:-5] + suffix
+        elif not is_story_key_artifact_class(name, story_key):
+            name = f"{name}{suffix}" if name else f"Generated{suffix}"
+
+    return name or f"Generated{suffix}"
 
 
 def _rename_java_class(java_content: str, old_name: str, new_name: str) -> str:

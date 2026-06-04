@@ -1016,6 +1016,15 @@ textarea.panel-content {
     flex-shrink: 0;
 }
 
+.change-story-key {
+    font-size: 10px;
+    padding: 2px 6px;
+    border-radius: 6px;
+    background: #312e81;
+    color: #c4b5fd;
+    flex-shrink: 0;
+}
+
 .change-file-path {
     flex: 1;
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;

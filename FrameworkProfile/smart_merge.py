@@ -4,11 +4,14 @@ import re
 
 from FrameworkProfile.change_parser import merge_content, resolve_target_filename
 from FrameworkProfile.java_artifacts import (
+    derive_page_class_name,
+    derive_step_def_class_name,
     is_story_key_artifact_class,
     extract_java_methods,
     methods_only_java,
     method_name_from_block,
 )
+from FrameworkProfile.templates import get_template
 from FrameworkProfile.ast_parser import _normalize_step_pattern
 
 MIN_RAG_MERGE_SCORE = 0.42
@@ -139,6 +142,66 @@ def _find_file_by_class_name(
     return None
 
 
+def _path_for_java_class(
+    class_name: str,
+    profile: dict,
+    catalog: dict | None,
+    artifact_type: str,
+) -> str:
+    """Resolve repo-relative path for a page object or step definition Java class."""
+    filename = f"{class_name}.java"
+    for rel_path in (catalog or {}):
+        rp = rel_path.replace("\\", "/")
+        if rp.endswith("/" + filename) or rp == filename:
+            return rp
+
+    template = get_template(profile.get("frameworkType", "custom"))
+    if artifact_type == "stepDef":
+        base_dir = (
+            profile.get("stepDefPath")
+            or template.get("stepDefPath", "step_definitions")
+        )
+    else:
+        base_dir = (
+            profile.get("pageObjectPath")
+            or template.get("pageObjectPath", "page_objects")
+        )
+    base_dir = base_dir.replace("\\", "/").strip("/")
+    return f"{base_dir}/{filename}"
+
+
+def _resolve_domain_java_target(
+    artifact_type: str,
+    new_content: str,
+    story_key: str,
+    profile: dict,
+    catalog: dict,
+    framework_index: dict | None,
+) -> tuple[str, str]:
+    """
+    Resolve step def or page object by domain class (BrandingSteps.java, BrandingPage.java).
+
+    Updates when the class file exists; otherwise creates a new file. Skips story-key paths
+    and RAG/index guessing that target NGDP-XXXX_step_defs.java.
+    """
+    if artifact_type == "stepDef":
+        class_name = derive_step_def_class_name(story_key, new_content)
+    else:
+        class_name = derive_page_class_name(story_key, new_content)
+
+    by_class = _find_file_by_class_name(
+        class_name, artifact_type, catalog, framework_index
+    )
+    if by_class:
+        return by_class, f"matched_class:{class_name}"
+
+    path = _path_for_java_class(class_name, profile, catalog, artifact_type)
+    if path in (catalog or {}):
+        return path, f"existing_file:{class_name}"
+    label = "step_def" if artifact_type == "stepDef" else "page_class"
+    return path, f"new_{label}:{class_name}"
+
+
 def _default_is_story_key_path(path: str, story_key: str, artifact_type: str) -> bool:
     if artifact_type != "pageObject" or not story_key:
         return False
@@ -156,6 +219,8 @@ def resolve_smart_target(
     framework_index: dict | None = None,
     rag_store=None,
     story_text: str = "",
+    separate_page_object_per_story: bool = False,
+    use_domain_java_targets: bool = False,
 ) -> tuple[str, str]:
     """
     Pick the best existing file to update, or the default new-file path.
@@ -168,6 +233,19 @@ def resolve_smart_target(
 
     if not profile.get("reuseExistingSteps", True):
         return default_path, "new_file"
+
+    domain_java = use_domain_java_targets or (
+        separate_page_object_per_story and artifact_type in ("pageObject", "stepDef")
+    )
+    if artifact_type in ("pageObject", "stepDef") and domain_java:
+        return _resolve_domain_java_target(
+            artifact_type,
+            new_content,
+            story_key,
+            profile,
+            catalog or {},
+            framework_index,
+        )
 
     query_story = (story_text or new_content or story_key).strip()
     generated_class = _class_in_content(new_content)

@@ -17,6 +17,11 @@ FEATURE_HEADER = re.compile(r'\*\*Feature File\*\*:?', re.IGNORECASE)
 STEPDEF_HEADER = re.compile(r'\*\*Step Definition Code\*\*:?', re.IGNORECASE)
 PAGEOBJECT_HEADER = re.compile(r'\*\*Page Object Code\*\*:?', re.IGNORECASE)
 STORY_KEY_PATTERN = re.compile(r'([A-Z]+-\d+)', re.IGNORECASE)
+MULTI_STORY_BLOCK_START = re.compile(
+    r'(?:^|\n)===\s*([A-Z][A-Z0-9]*-\d+)\s*:[^\n]*\s*===\s*\n',
+    re.MULTILINE | re.IGNORECASE,
+)
+MULTI_STORY_BLOCK_END = re.compile(r'\n-+\s*End\s*-+\s*', re.IGNORECASE)
 CLASS_PATTERN = re.compile(r'class\s+(\w+)')
 
 JAVA_BLOCK_START = re.compile(
@@ -81,6 +86,27 @@ def extract_story_key(text: str, fallback: str = "STORY") -> str:
     """Extract a Jira-style story key from generated content or hint text."""
     match = STORY_KEY_PATTERN.search(text or "")
     return match.group(1).upper() if match else fallback
+
+
+def split_multi_story_generated_content(content: str) -> list[tuple[str, str]]:
+    """
+    Split parallel multi-story LLM output into (story_key, segment) pairs.
+
+    Blocks are produced as === NGDP-123: summary === ... ------------------End---------------------
+    """
+    text = content or ""
+    matches = list(MULTI_STORY_BLOCK_START.finditer(text))
+    if len(matches) < 2:
+        return [(extract_story_key(text), text)]
+
+    segments: list[tuple[str, str]] = []
+    for idx, match in enumerate(matches):
+        story_key = match.group(1).upper()
+        start = match.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+        segment = MULTI_STORY_BLOCK_END.sub("\n", text[start:end]).strip()
+        segments.append((story_key, segment))
+    return segments
 
 
 def clean_generated_block(content: str) -> str:

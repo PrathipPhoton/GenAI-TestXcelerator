@@ -36,6 +36,7 @@ def resolve_story_targets(
             catalog or {},
             framework_index,
             rag_store,
+            use_domain_java_targets=artifact_type in ("stepDef", "pageObject"),
         )
         exists = _path_exists_in_framework(path, artifact_type, catalog, framework_index)
         targets[artifact_type] = {

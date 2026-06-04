@@ -1665,8 +1665,11 @@ function renderChangesPreview(plan) {
     const pa = plan.parsedArtifacts || {};
     const parsedNote = [pa.feature && "feature", pa.stepDef && "steps", pa.pageObject && "page object"]
         .filter(Boolean).join(", ");
+    const storyLabel = plan.multiStory && plan.storyKeys?.length
+        ? plan.storyKeys.join(", ")
+        : plan.storyKey;
     let summaryText = plan.totalFiles
-        ? `Story ${plan.storyKey}: ${s.create || 0} new file(s), ${s.update || 0} update(s)`
+        ? `${plan.multiStory ? "Stories" : "Story"} ${storyLabel}: ${s.create || 0} new file(s), ${s.update || 0} update(s)`
         : "No file changes detected. Enable Code checkbox and sync framework first.";
     if (s.unchanged) {
         summaryText += `, ${s.unchanged} unchanged (review only)`;
@@ -1696,6 +1699,7 @@ function renderChangesPreview(plan) {
             .replace("pageObject", "page object");
         headerMain.innerHTML = `
             <span class="change-action-badge ${change.action}">${change.action}</span>
+            ${plan.multiStory && change.storyKey ? `<span class="change-story-key">${escapeHtml(change.storyKey)}</span>` : ""}
             ${artifactLabel ? `<span class="change-artifact-type">${escapeHtml(artifactLabel)}</span>` : ""}
             ${change.path ? `<span class="change-file-path" title="${escapeHtml(change.path)}">${escapeHtml(change.path)}</span>` : ""}
             ${change.mergeReason ? `<span class="change-merge-reason" title="${escapeHtml(change.mergeReason)}">↳ ${escapeHtml(change.mergeReason)}</span>` : ""}
